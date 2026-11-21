@@ -145,3 +145,6 @@ export const CreditsSchema = z.object({
   month_to_date: z.object({ spent: count, cap: z.number().nonnegative() }),
 });
 export type Credits = z.infer<typeof CreditsSchema>;
+
+export const BuyBoxListSchema = z.object({ buy_boxes: z.array(BuyBoxSchema) });
+export type BuyBoxList = z.infer<typeof BuyBoxListSchema>;

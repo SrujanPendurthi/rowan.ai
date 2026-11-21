@@ -3,7 +3,7 @@ import type { Deps } from './app.ts';
 import { getCookie, readBody, sendError } from './http.ts';
 
 const requestHeaders = ['content-type', 'idempotency-key', 'accept'];
-const responseHeaders = ['content-type', 'content-disposition', 'retry-after', 'idempotent-replay', 'www-authenticate'];
+const responseHeaders = ['content-type', 'content-disposition', 'retry-after', 'idempotent-replay', 'www-authenticate', 'x-rowan-redacted-fields'];
 
 export function proxyRoutes(deps: Deps) {
   return [{

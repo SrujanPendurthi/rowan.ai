@@ -1,3 +1,4 @@
+import { serveStatic } from './static.ts';
 import type http from 'node:http';
 import { authRoutes } from './auth/routes.ts';
 import { keysRoutes } from './keys/routes.ts';
@@ -37,6 +38,7 @@ export function createApp(deps: Deps): http.RequestListener {
       }
       const route = routes.find((entry) => (entry.method === '*' || entry.method === req.method) && entry.pattern.test(path));
       if (route) await route.handler(req, res);
+      else if (deps.config.webDist && await serveStatic(req, res, deps.config.webDist)) return;
       else sendError(res, 404, 'not_found', 'not found');
     })().catch((error: unknown) => {
       if (res.headersSent) {

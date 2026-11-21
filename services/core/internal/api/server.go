@@ -89,6 +89,7 @@ func New(deps Deps) http.Handler {
 	route := func(pattern string, idempotent bool, h handlerFunc) {
 		mux.HandleFunc(pattern, s.wrap(idempotent, h))
 	}
+	route("GET /v1/buy-boxes", false, (*server).listBuyBoxes)
 	route("POST /v1/buy-boxes", true, (*server).createBuyBox)
 	route("GET /v1/buy-boxes/{id}", false, (*server).getBuyBox)
 	route("GET /v1/buy-boxes/{id}/evaluations", false, (*server).listEvaluations)

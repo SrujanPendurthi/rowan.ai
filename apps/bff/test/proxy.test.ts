@@ -206,3 +206,10 @@ test('proxy forwards normalized absolute request targets and retains the query',
   });
   assert.equal(core.requests[0]!.url, '/v1/credits?x=1&name=a%2Fb');
 });
+
+test('proxy passes redacted fields header', async (t) => {
+  const core = await fakeCore(t, 200, 'csv', {'X-Rowan-Redacted-Fields':'revenue_cents'});
+  const client = await clientFor(t, core.url);
+  const response = await client.request('GET', '/api/v1/exports', {headers:cookie});
+  assert.equal(response.headers.get('X-Rowan-Redacted-Fields'), 'revenue_cents');
+});

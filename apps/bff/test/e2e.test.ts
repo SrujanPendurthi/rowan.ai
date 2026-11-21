@@ -12,7 +12,7 @@ import { promisify } from 'node:util';
 import { z } from 'zod';
 import { loadConfig } from '../src/config.ts';
 import {
-  BuyBoxSchema, CompanySchema, CreditsSchema, DiscoveryResultSchema, EnrichmentRunSchema,
+  BuyBoxListSchema, BuyBoxSchema, CompanySchema, CreditsSchema, DiscoveryResultSchema, EnrichmentRunSchema,
   ErrorBodySchema, EvaluationsSchema, QuoteSchema,
   ReviewQueueSchema,
 } from '../src/core/schemas.ts';
@@ -138,6 +138,8 @@ test('browser session completes the core loop and revocation applies directly at
       body: { name: 'FL HVAC', criteria: { states_in: ['FL'], revenue_min_cents: 200000000 } },
     }), BuyBoxSchema, 201);
     buyBoxId = buyBox.id;
+    const listed = await success(await client.request('GET', '/api/v1/buy-boxes'), BuyBoxListSchema);
+    assert.ok(listed.buy_boxes.some((box) => box.id === buyBoxId));
     const discovery = await success(await client.request('POST', '/api/v1/discovery/search', {
       body: { buy_box_id: buyBoxId },
     }), DiscoveryResultSchema);

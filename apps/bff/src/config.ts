@@ -1,6 +1,8 @@
+import path from 'node:path';
 import { z } from 'zod';
 
 export type Config = {
+  webDist?: string;
   databaseUrl: string;
   coreUrl: string;
   webOrigin: string;
@@ -10,6 +12,7 @@ export type Config = {
 
 const httpURL = z.url({ protocol: /^https?$/ }).transform((value) => value.replace(/\/+$/, ''));
 const envSchema = z.object({
+  ROWAN_WEB_DIST: z.string().refine(path.isAbsolute, 'must be an absolute path').optional(),
   DATABASE_URL: z.url({ protocol: /^postgres(ql)?$/ }),
   ROWAN_CORE_URL: httpURL,
   ROWAN_WEB_ORIGIN: httpURL.refine((value) => new URL(value).origin === value, 'must be a canonical origin'),
@@ -24,6 +27,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
     throw new Error(`Invalid ${issue?.path.join('.')}: ${issue?.message}`);
   }
   return {
+    webDist: result.data.ROWAN_WEB_DIST,
     databaseUrl: result.data.DATABASE_URL,
     coreUrl: result.data.ROWAN_CORE_URL,
     webOrigin: result.data.ROWAN_WEB_ORIGIN,

@@ -1,0 +1,37 @@
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { readFile, realpath, stat } from 'node:fs/promises';
+import path from 'node:path';
+
+const types: Record<string, string> = {
+  '.html':'text/html', '.js':'text/javascript', '.css':'text/css', '.svg':'image/svg+xml',
+  '.png':'image/png', '.ico':'image/x-icon', '.woff2':'font/woff2', '.json':'application/json',
+  '.map':'application/json',
+};
+
+export async function serveStatic(req: IncomingMessage, res: ServerResponse, dist: string): Promise<boolean> {
+  const pathname = new URL(req.url ?? '/', 'http://localhost').pathname;
+  if (!['GET','HEAD'].includes(req.method ?? '') || pathname === '/api' || pathname.startsWith('/api/')
+      || pathname === '/healthz') return false;
+  const root = await realpath(dist);
+  let decoded: string;
+  try { decoded = decodeURIComponent(pathname); } catch { res.writeHead(404); res.end(); return true; }
+  const inside = (file: string) => file.startsWith(root + path.sep);
+  let file = path.resolve(root, '.' + decoded);
+  if (file === root) file = path.join(root, 'index.html');
+  if (!inside(file)) { res.writeHead(404); res.end(); return true; }
+  try {
+    file = await realpath(file);
+    if (!inside(file)) { res.writeHead(404); res.end(); return true; }
+    if (!(await stat(file)).isFile()) file = path.join(root, 'index.html');
+  } catch { file = path.join(root, 'index.html'); }
+  try {
+    file = await realpath(file);
+    if (!inside(file)) { res.writeHead(404); res.end(); return true; }
+    const body = await readFile(file);
+    res.writeHead(200, {'Content-Type':types[path.extname(file)] ?? 'application/octet-stream',
+      'Cache-Control':pathname.startsWith('/assets/') && file !== path.join(root,'index.html')
+        ? 'public, max-age=31536000, immutable' : 'no-cache'});
+    res.end(req.method === 'HEAD' ? undefined : body);
+  } catch { res.writeHead(404); res.end(); }
+  return true;
+}

@@ -195,3 +195,23 @@ func (s *server) discoverySearch(c *call) (response, error) {
 	}
 	return jsonResponse(200, map[string]any{"buy_box_id": in.BuyBoxID, "results": list}), nil
 }
+
+func (s *server) listBuyBoxes(c *call) (response, error) {
+	rows, err := s.Pool.Query(c.ctx(), `SELECT id::text,name,criteria,thesis_notes,created_at,updated_at
+ FROM buy_boxes WHERE workspace_id=$1 ORDER BY created_at DESC, id LIMIT 200`, c.key.WorkspaceID)
+	if err != nil {
+		return response{}, fmt.Errorf("list buy boxes: %w", err)
+	}
+	boxes, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (buyBoxJSON, error) {
+		var b buyBoxJSON
+		err := row.Scan(&b.ID, &b.Name, &b.Criteria, &b.ThesisNotes, &b.CreatedAt, &b.UpdatedAt)
+		return b, err
+	})
+	if err != nil {
+		return response{}, fmt.Errorf("scan buy boxes: %w", err)
+	}
+	if boxes == nil {
+		boxes = []buyBoxJSON{}
+	}
+	return jsonResponse(200, map[string]any{"buy_boxes": boxes}), nil
+}
