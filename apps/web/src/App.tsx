@@ -1,3 +1,6 @@
+import { BuyBoxListPage } from './buybox/BuyBoxListPage.tsx';
+import { BuyBoxFormPage } from './buybox/BuyBoxFormPage.tsx';
+import { BuyBoxDetailPage } from './buybox/BuyBoxDetailPage.tsx';
 import { Navigate, Route, Routes } from 'react-router';
 import { AuthProvider, RequireAuth } from './auth/AuthContext.tsx';
 import { LoginPage } from './auth/LoginPage.tsx';
@@ -8,7 +11,7 @@ export function App() {
     <Route path="/login" element={<LoginPage/>}/><Route path="/signup" element={<SignupPage/>}/>
     <Route element={<RequireAuth><Layout/></RequireAuth>}>
       <Route index element={<Navigate to="/buy-boxes" replace/>}/>
-      <Route path="/buy-boxes" element={<h1>Buy-Boxes</h1>}/>
+      <Route path="/buy-boxes" element={<BuyBoxListPage/>}/><Route path="/buy-boxes/new" element={<BuyBoxFormPage/>}/><Route path="/buy-boxes/:id" element={<BuyBoxDetailPage/>}/>
       <Route path="*" element={<h1>Not found</h1>}/>
     </Route>
   </Routes></AuthProvider>;
