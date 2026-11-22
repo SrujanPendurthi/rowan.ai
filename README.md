@@ -117,4 +117,50 @@ Agents call the core directly with `rk_live_` keys created through the authentic
 go run ./services/core/cmd/rowanctl credits topup --workspace "$WS" --credits 100
 ```
 
-From the repository root, `make test` runs both Go tests with `-race` and BFF type checking and tests. Start PostgreSQL on port 54329 with `make db-up` first.
+From the repository root, `make test` runs Go tests with `-race`, BFF type checking and tests, and web type checking and Vitest tests. Start PostgreSQL on port 54329 with `make db-up` first.
+
+## Web
+
+The React app requires Node >=24. It uses the BFF on the same browser origin; Vite proxies `/api` during development.
+
+Start PostgreSQL and the core from the repository root:
+
+```sh
+make db-up
+export DATABASE_URL='postgres://rowan:rowan@localhost:54329/rowan?sslmode=disable'
+ROWAN_PROVIDER=registry ROWAN_ARTIFACT_DIR=./artifacts go run ./services/core/cmd/core
+```
+
+In a second terminal, start the BFF on port 8081:
+
+```sh
+export DATABASE_URL='postgres://rowan:rowan@localhost:54329/rowan?sslmode=disable'
+export ROWAN_CORE_URL=http://localhost:8080
+cd apps/bff && npm ci
+ROWAN_WEB_ORIGIN=http://localhost:5173 ROWAN_COOKIE_SECURE=false npm start
+```
+
+In a third terminal, start the web app:
+
+```sh
+cd apps/web && npm ci && npm run dev
+```
+
+Open http://localhost:5173 and sign up. New workspaces start with zero credits. Find the workspace ID in the authenticated `GET /api/me` response and seed credits from the repository root:
+
+```sh
+DATABASE_URL='postgres://rowan:rowan@localhost:54329/rowan?sslmode=disable'   go run ./services/core/cmd/rowanctl credits topup --workspace "$WS" --credits 100
+```
+
+For production, build the web app, then serve its absolute dist directory through the BFF:
+
+```sh
+cd apps/web && npm ci && npm run build
+# From the repository root, with DATABASE_URL and ROWAN_CORE_URL configured:
+cd apps/bff && npm ci
+ROWAN_WEB_DIST=/absolute/path/to/rowan/apps/web/dist   ROWAN_WEB_ORIGIN=https://rowan.ai ROWAN_COOKIE_SECURE=true npm start
+```
+
+Set `ROWAN_WEB_ORIGIN` to the exact public origin and terminate HTTPS at the deployment edge. `ROWAN_WEB_DIST` is optional; without it the BFF serves only its API. Built assets use immutable caching; HTML and SPA fallbacks use `no-cache`.
+
+Run `make db-up` then `make test` from the repository root to check Go with `-race`, BFF TypeScript and Node tests, and web TypeScript and Vitest tests. The BFF production static test uses `apps/web/dist` when present and skips when absent.

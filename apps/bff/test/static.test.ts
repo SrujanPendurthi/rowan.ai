@@ -41,3 +41,19 @@ test('static files, SPA fallback, traversal containment, and API exclusion', asy
   assert.equal(root.status,404);
   assert.match(root.headers.get('content-type') ?? '', /json/);
 });
+
+test('production web dist serves the React root when built', async (t) => {
+  const { existsSync } = await import('node:fs');
+  const { fileURLToPath } = await import('node:url');
+  const dist = fileURLToPath(new URL('../../web/dist/', import.meta.url));
+  if (!existsSync(join(dist, 'index.html'))) { t.skip('web dist has not been built'); return; }
+  const pool = new pg.Pool();
+  t.after(() => pool.end());
+  const config = loadConfig({DATABASE_URL:'postgres://x:x@localhost/x', ROWAN_CORE_URL:'http://localhost:8080',
+    ROWAN_WEB_ORIGIN:'http://localhost:8081', ROWAN_WEB_DIST:dist});
+  const client = await startApp(t,{pool,config});
+  const response = await client.request('GET','/');
+  assert.equal(response.status,200);
+  assert.match(response.headers.get('content-type') ?? '', /text\/html/);
+  assert.ok((await response.text()).includes('<div id="root">'));
+});
