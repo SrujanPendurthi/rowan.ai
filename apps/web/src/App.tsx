@@ -1,3 +1,4 @@
+import { CompanyPage } from './company/CompanyPage.tsx';
 import { EnrichPage } from './enrich/EnrichPage.tsx';
 import { BuyBoxListPage } from './buybox/BuyBoxListPage.tsx';
 import { BuyBoxFormPage } from './buybox/BuyBoxFormPage.tsx';
@@ -13,7 +14,7 @@ export function App() {
     <Route element={<RequireAuth><Layout/></RequireAuth>}>
       <Route index element={<Navigate to="/buy-boxes" replace/>}/>
       <Route path="/buy-boxes" element={<BuyBoxListPage/>}/><Route path="/buy-boxes/new" element={<BuyBoxFormPage/>}/><Route path="/buy-boxes/:id" element={<BuyBoxDetailPage/>}/>
-      <Route path="/buy-boxes/:id/enrich" element={<EnrichPage/>}/><Route path="*" element={<h1>Not found</h1>}/>
+      <Route path="/buy-boxes/:id/enrich" element={<EnrichPage/>}/><Route path="/companies/:id" element={<CompanyPage/>}/><Route path="*" element={<h1>Not found</h1>}/>
     </Route>
   </Routes></AuthProvider>;
 }
