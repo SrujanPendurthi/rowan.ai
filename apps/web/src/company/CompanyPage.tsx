@@ -12,7 +12,7 @@ export function CompanyPage(){
  const {id}=useParams();const location=useLocation();const notice=z.object({notice:z.string()}).safeParse(location.state);
  const [company,setCompany]=useState<Company>();const [error,setError]=useState<unknown>();const [selected,setSelected]=useState<string[]>([]);
  const [dialog,setDialog]=useState(false);
- useEffect(()=>{let active=true;setCompany(undefined);setSelected([]);setError(undefined);
+ useEffect(()=>{let active=true;setCompany(undefined);setSelected([]);setDialog(false);setError(undefined);
  void api('/v1/companies/'+id,CompanySchema).then(c=>{if(active)setCompany(c);}).catch(e=>{if(active)setError(e);});
  return()=>{active=false;};},[id]);
  const proxy=company?.proxy_summary;const activeCount=company?.links.filter(l=>l.status==='active').length??0;

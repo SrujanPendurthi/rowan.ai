@@ -23,7 +23,7 @@ export async function apiRaw(path: string, opts: Options = {}): Promise<Response
     response = await fetch('/api'+path,{method:opts.method ?? 'GET', credentials:'same-origin',headers,
       ...(opts.body !== undefined ? {body:JSON.stringify(opts.body)} : {})});
   } catch { throw new ApiError(0,'network_error','Network error. Please retry.'); }
-  if (response.status===401 && path!=='/auth/login') unauthorized();
+  if (response.status===401 && path!=='/auth/login' && path!=='/me') unauthorized();
   if (!response.ok) {
     let body: unknown;
     try { body=await response.json(); } catch(error) { return unexpected(error); }

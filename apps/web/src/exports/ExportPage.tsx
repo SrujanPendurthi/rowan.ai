@@ -13,6 +13,7 @@ export function ExportPage(){
  useEffect(()=>{void api('/v1/buy-boxes',BuyBoxListSchema).then(value=>{setList(value);setId(current=>current||value.buy_boxes[0]?.id||'');}).catch(setError);},[]);
  function changed(){key.current=null;setRedacted('');}
  return <><h1>Export center</h1><form onSubmit={async e=>{e.preventDefault();if(busy)return;
+ if(!fit.length){setValidation('Select at least one fit.');return;}
  if(!columns.length){setValidation('Select at least one column.');return;}if(!id){setValidation('Select a Buy-Box.');return;}
  setValidation('');setError(undefined);setRedacted('');setBusy(true);key.current??=crypto.randomUUID();
  try{

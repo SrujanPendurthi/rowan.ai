@@ -1,5 +1,5 @@
 import { expect,test } from 'vitest';
-import { screen,fireEvent,waitFor } from '@testing-library/react';
+import { screen,fireEvent,waitFor,act } from '@testing-library/react';
 import { fakeApi,renderApp,json,sessionRoutes } from './fakeApi.ts';
 const id='00000000-0000-4000-8000-000000000010';
 export const box={id,name:'FL trades',criteria:{},thesis_notes:'Research',created_at:'2026-11-21T00:00:00Z',updated_at:'2026-11-21T00:00:00Z'};
@@ -45,4 +45,40 @@ test('detail shows unverified badge and filter re-queries discovery',async()=>{
  expect(await calls.filter(c=>c.method==='POST')[1]!.json()).toMatchObject({fit:['match','partial_unverified','fail']});
  fireEvent.click(screen.getByLabelText('fail'));
  await waitFor(()=>expect(calls.filter(c=>c.method==='POST')).toHaveLength(3));
+});
+
+const result=(name:string)=>({buy_box_id:id,results:[{id,display_name:name,pending_review:false,fit:'match',overall_score:1,evaluated_at:box.created_at,criteria_breakdown:[]}]});
+test('zero fits clears leads and skips discovery',async()=>{
+ const calls=fakeApi({...sessionRoutes,['GET /api/v1/buy-boxes/'+id]:()=>json(box),
+ 'POST /api/v1/discovery/search':()=>json(result('Acme'))});
+ renderApp('/buy-boxes/'+id);await screen.findByText('Acme');
+ fireEvent.click(screen.getByLabelText('match'));await waitFor(()=>expect(calls.filter(c=>c.method==='POST')).toHaveLength(2));
+ fireEvent.click(screen.getByLabelText('partial_unverified'));
+ expect(screen.getByText('Select at least one fit.')).toBeVisible();expect(screen.queryByText('Acme')).not.toBeInTheDocument();
+ expect(calls.filter(c=>c.method==='POST')).toHaveLength(2);
+});
+test('discovery error preserves loaded buy box header',async()=>{
+ fakeApi({...sessionRoutes,['GET /api/v1/buy-boxes/'+id]:()=>json(box),
+ 'POST /api/v1/discovery/search':()=>json({error:{code:'unavailable',message:'Discovery unavailable'}},503)});
+ renderApp('/buy-boxes/'+id);await screen.findByText('Discovery unavailable');
+ expect(await screen.findByRole('heading',{name:'FL trades'})).toBeVisible();expect(screen.getByText('Research')).toBeVisible();
+});
+test('slow old discovery cannot overwrite newer filter results',async()=>{
+ let resolveFirst!:(r:Response)=>void;let count=0;
+ fakeApi({...sessionRoutes,['GET /api/v1/buy-boxes/'+id]:()=>json(box),
+ 'POST /api/v1/discovery/search':()=>++count===1?new Promise<Response>(resolve=>{resolveFirst=resolve;}):json(result('New lead'))});
+ renderApp('/buy-boxes/'+id);await screen.findByRole('heading',{name:'FL trades'});
+ fireEvent.click(screen.getByLabelText('fail'));await screen.findByText('New lead');
+ await act(async()=>{resolveFirst(json(result('Old lead')));});
+ expect(screen.queryByText('Old lead')).not.toBeInTheDocument();expect(screen.getByText('New lead')).toBeVisible();
+});
+test('buy box and discovery errors stay separate',async()=>{
+ fakeApi({...sessionRoutes,['GET /api/v1/buy-boxes/'+id]:()=>json({error:{code:'unavailable',message:'Box unavailable'}},503),
+ 'POST /api/v1/discovery/search':()=>json({error:{code:'unavailable',message:'Discovery unavailable'}},503)});
+ renderApp('/buy-boxes/'+id);await screen.findByText('Discovery unavailable');expect(screen.getByText('Box unavailable')).toBeVisible();
+});
+test('credits and review errors stay separate',async()=>{
+ fakeApi({...sessionRoutes,'GET /api/v1/credits':()=>json({error:{code:'unavailable',message:'Credits unavailable'}},503),
+ 'GET /api/v1/review-queue':()=>json({error:{code:'unavailable',message:'Review unavailable'}},503)});
+ renderApp('/buy-boxes');await screen.findByText('Review unavailable');expect(screen.getByText('Credits unavailable')).toBeVisible();
 });

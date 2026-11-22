@@ -12,6 +12,11 @@ export async function serveStatic(req: IncomingMessage, res: ServerResponse, dis
   const pathname = new URL(req.url ?? '/', 'http://localhost').pathname;
   if (!['GET','HEAD'].includes(req.method ?? '') || pathname === '/api' || pathname.startsWith('/api/')
       || pathname === '/healthz') return false;
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'same-origin');
+  res.setHeader('Content-Security-Policy', "default-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'");
+  res.setHeader('Content-Length', '0');
   const root = await realpath(dist);
   let decoded: string;
   try { decoded = decodeURIComponent(pathname); } catch { res.writeHead(404); res.end(); return true; }
@@ -28,7 +33,7 @@ export async function serveStatic(req: IncomingMessage, res: ServerResponse, dis
     file = await realpath(file);
     if (!inside(file)) { res.writeHead(404); res.end(); return true; }
     const body = await readFile(file);
-    res.writeHead(200, {'Content-Type':types[path.extname(file)] ?? 'application/octet-stream',
+    res.writeHead(200, {'Content-Length':body.length, 'Content-Type':types[path.extname(file)] ?? 'application/octet-stream',
       'Cache-Control':pathname.startsWith('/assets/') && file !== path.join(root,'index.html')
         ? 'public, max-age=31536000, immutable' : 'no-cache'});
     res.end(req.method === 'HEAD' ? undefined : body);

@@ -36,3 +36,14 @@ test.each([true,false])('revoke confirmation %s',async confirmed=>{
  if(confirmed)await screen.findByText('Revoked');
  await waitFor(()=>expect(calls.filter(c=>c.method==='DELETE')).toHaveLength(confirmed?1:0));
 });
+
+test.each(['missing','rejected'])('clipboard %s shows manual copy help',async mode=>{
+ Object.defineProperty(navigator,'clipboard',{value:mode==='missing'?undefined:{writeText:vi.fn().mockRejectedValue(new Error('denied'))},configurable:true});
+ fakeApi({...sessionRoutes,'GET /api/keys':()=>json({keys:[]}),
+ 'POST /api/keys':()=>json({key,token:'rk_live_secret'})});
+ renderApp('/settings/keys');await screen.findByLabelText('Label');
+ fireEvent.change(screen.getByLabelText('Label'),{target:{value:'new'}});
+ fireEvent.click(screen.getByRole('button',{name:'Create key'}));await screen.findByLabelText('New API key');
+ fireEvent.click(screen.getByRole('button',{name:'Copy'}));
+ await screen.findByText('Copy failed — select the key and copy it manually.');
+});

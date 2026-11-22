@@ -1,8 +1,10 @@
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import { createServer, IncomingMessage, request } from 'node:http';
 import { Socket } from 'node:net';
 import test from 'node:test';
-import { readdir } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, rm, readdir } from 'node:fs/promises';
 import { z } from 'zod';
 import { once } from 'node:events';
 import { createApp } from '../src/app.ts';
@@ -118,4 +120,18 @@ test('web origin rejects paths and noncanonical origins while core URL permits p
     assert.throws(() => loadConfig({ ...env, ROWAN_WEB_ORIGIN }), /ROWAN_WEB_ORIGIN/);
   }
   assert.equal(loadConfig({ ...env, ROWAN_CORE_URL: 'http://localhost:8080/app/' }).coreUrl, 'http://localhost:8080/app');
+});
+
+test('web dist config requires absolute directory containing index.html', async (t) => {
+  const dist = await mkdtemp(join(tmpdir(), 'rowan-config-'));
+  t.after(() => rm(dist, {recursive:true,force:true}));
+  for (const ROWAN_WEB_DIST of ['relative/dist', join(dist,'missing'), dist]) {
+    assert.throws(() => loadConfig({...env,ROWAN_WEB_DIST}), /ROWAN_WEB_DIST/);
+  }
+  await mkdir(join(dist,'index.html'));
+  assert.throws(() => loadConfig({...env,ROWAN_WEB_DIST:dist}), /ROWAN_WEB_DIST/);
+  await rm(join(dist,'index.html'),{recursive:true});
+  await writeFile(join(dist,'index.html'), '<div id="root"></div>');
+  assert.throws(() => loadConfig({...env,ROWAN_WEB_DIST:join(dist,'index.html')}), /ROWAN_WEB_DIST/);
+  assert.equal(loadConfig({...env,ROWAN_WEB_DIST:dist}).webDist, dist);
 });

@@ -32,3 +32,11 @@ test('export 400 message inline',async()=>{
  renderApp('/exports?buy_box='+id);await screen.findByRole('option',{name:'FL Trades'});
  fireEvent.click(screen.getByRole('button',{name:'Export CSV'}));await screen.findByText('unknown export column');
 });
+
+test('no fit blocks export',async()=>{
+ const calls=fakeApi({...sessionRoutes,'GET /api/v1/buy-boxes':list});
+ renderApp('/exports?buy_box='+id);await screen.findByRole('option',{name:'FL Trades'});
+ fireEvent.click(screen.getByLabelText('match'));fireEvent.click(screen.getByRole('button',{name:'Export CSV'}));
+ expect(screen.getByText('Select at least one fit.')).toBeVisible();
+ expect(calls.some(c=>c.method==='POST')).toBe(false);
+});

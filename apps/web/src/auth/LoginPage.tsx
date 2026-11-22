@@ -10,7 +10,13 @@ export function LoginPage() {
   return <main><h1>Log in</h1>{params.has('expired') && <p role="status">Your session expired</p>}
     <form onSubmit={async e=>{e.preventDefault();if(busy)return;setBusy(true);try{
       await login(email,password);await refresh();
-      const next=params.get('next');navigate(next?.startsWith('/')&&!next.startsWith('//')?next:'/buy-boxes');
+      const next=params.get('next');let target='/buy-boxes';
+      try {
+        const u=new URL(next??'/buy-boxes',window.location.origin);
+        // Encoded controls can become a different path when the router decodes them.
+        if(u.origin===window.location.origin&&!/%(?:0[0-9a-f]|1[0-9a-f]|7f)/i.test(u.pathname)) target=u.pathname+u.search+u.hash;
+      } catch { /* Invalid URLs use the default destination. */ }
+      navigate(target);
     }catch(err){setError(err);}finally{setBusy(false);}}}>
       <label>Email<input type="email" required value={email} onChange={e=>setEmail(e.target.value)}/></label>
       <label>Password<input type="password" required minLength={12} value={password} onChange={e=>setPassword(e.target.value)}/></label>

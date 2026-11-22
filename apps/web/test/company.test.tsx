@@ -1,3 +1,7 @@
+import {render} from '@testing-library/react';
+import {Link,MemoryRouter,Routes,Route} from 'react-router';
+import {CompanyPage} from '../src/company/CompanyPage.tsx';
+import {SplitDialog} from '../src/company/SplitDialog.tsx';
 import {expect,test} from 'vitest';
 import {screen,fireEvent,waitFor} from '@testing-library/react';
 import {fakeApi,renderApp,json,sessionRoutes} from './fakeApi.ts';
@@ -44,4 +48,20 @@ test('split requires selection, remaining source, reason, and posts with key',as
  const req=calls.find(c=>c.method==='POST')!;
  expect(await req.json()).toEqual({source_record_ids:[id],reason:'Separate entities'});
  expect(req.headers.get('Idempotency-Key')).toBeTruthy();
+});
+
+test('company navigation closes stale split dialog',async()=>{
+ fakeApi({...routes(),['GET /api/v1/companies/'+second]:()=>json({...company,id:second,display_name:'Other company'})});
+ render(<MemoryRouter initialEntries={['/companies/'+id]}><Link to={'/companies/'+second}>Other company link</Link><Routes><Route path="/companies/:id" element={<CompanyPage/>}/></Routes></MemoryRouter>);
+ await screen.findByText('Acme');fireEvent.click(screen.getAllByRole('checkbox')[0]!);
+ fireEvent.click(screen.getByRole('button',{name:'Split selected…'}));expect(screen.getByRole('dialog')).toBeVisible();
+ fireEvent.click(screen.getByText('Other company link'));await screen.findByText('Other company');
+ expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+});
+test('split dialog refuses empty source records',async()=>{
+ const calls=fakeApi(sessionRoutes);
+ render(<MemoryRouter><SplitDialog companyId={id} sourceRecordIds={[]} onClose={()=>{}}/></MemoryRouter>);
+ fireEvent.change(screen.getByLabelText('Reason'),{target:{value:'Separate'}});
+ fireEvent.submit(screen.getByRole('button',{name:'Confirm split'}).closest('form')!);
+ expect(calls).toHaveLength(0);expect(screen.getByRole('button',{name:'Confirm split'})).toBeDisabled();
 });

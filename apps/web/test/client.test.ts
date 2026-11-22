@@ -29,3 +29,9 @@ test('401 calls handler except on login',async () => {
   await expect(api('/auth/login',z.string())).rejects.toThrow();
   expect(handler).toHaveBeenCalledTimes(1);
 });
+
+test('initial me 401 does not call expiry handler',async()=>{
+ const handler=vi.fn();setUnauthorizedHandler(handler);
+ vi.stubGlobal('fetch',vi.fn().mockResolvedValue(Response.json({error:{code:'unauthorized',message:'authentication required'}},{status:401})));
+ await expect(api('/me',z.string())).rejects.toThrow();expect(handler).not.toHaveBeenCalled();
+});

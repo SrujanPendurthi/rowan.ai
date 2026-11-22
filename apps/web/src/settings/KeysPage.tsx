@@ -1,7 +1,7 @@
 import {useEffect,useState} from 'react';
 import {z} from 'zod';
 import {ApiKeyListSchema,CreatedKeySchema, type ApiKeySchema} from '../api/bff.ts';
-import {api} from '../api/client.ts';
+import {api,ApiError} from '../api/client.ts';
 import {ErrorPanel} from '../ui/ErrorPanel.tsx';
 const formSchema=z.object({label:z.string().trim().min(1).max(100),monthly_spend_cap:z.number().int().min(0).max(1000000),rate_per_minute:z.number().int().min(1).max(600)});
 export function KeysPage(){
@@ -31,5 +31,11 @@ export function KeysPage(){
  <label>Rate per minute<input type="number" required min={1} max={600} step={1} disabled={busy} value={rate} onChange={e=>setRate(e.target.value)}/></label>
  {validation&&<p role="alert">{validation}</p>}<button disabled={busy}>Create key</button></form>
  {token&&<section><p>This key is shown once. Store it now.</p><label>New API key<input readOnly value={token}/></label>
- <button onClick={()=>void navigator.clipboard.writeText(token).catch(setError)}>Copy</button></section>}</>;
+ <button onClick={async()=>{
+   try {
+    const copying=navigator.clipboard?.writeText(token);
+    if(!copying)throw new Error('Clipboard unavailable');
+    await copying;setError(undefined);
+   }catch{setError(new ApiError(0,'clipboard_unavailable','Copy failed — select the key and copy it manually.'));}
+ }}>Copy</button></section>}</>;
 }
