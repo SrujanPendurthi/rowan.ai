@@ -1,0 +1,19 @@
+import { useState } from 'react';
+import { Link, useNavigate, useSearchParams } from 'react-router';
+import { login } from '../api/bff.ts';
+import { useAuth } from './AuthContext.tsx';
+import { ErrorPanel } from '../ui/ErrorPanel.tsx';
+export function LoginPage() {
+  const [email,setEmail]=useState('');const [password,setPassword]=useState('');
+  const [error,setError]=useState<unknown>();const [busy,setBusy]=useState(false);
+  const {refresh}=useAuth();const navigate=useNavigate();const [params]=useSearchParams();
+  return <main><h1>Log in</h1>{params.has('expired') && <p role="status">Your session expired</p>}
+    <form onSubmit={async e=>{e.preventDefault();if(busy)return;setBusy(true);try{
+      await login(email,password);await refresh();
+      const next=params.get('next');navigate(next?.startsWith('/')&&!next.startsWith('//')?next:'/buy-boxes');
+    }catch(err){setError(err);}finally{setBusy(false);}}}>
+      <label>Email<input type="email" required value={email} onChange={e=>setEmail(e.target.value)}/></label>
+      <label>Password<input type="password" required minLength={12} value={password} onChange={e=>setPassword(e.target.value)}/></label>
+      <ErrorPanel error={error}/><button disabled={busy}>Log in</button>
+    </form><Link to="/signup">Sign up</Link></main>;
+}

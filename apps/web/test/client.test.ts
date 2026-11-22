@@ -1,0 +1,31 @@
+import { expect, test, vi } from 'vitest';
+import { z } from 'zod';
+import { api, setUnauthorizedHandler } from '../src/api/client.ts';
+test('success parses; idempotency and JSON headers reach fetch', async () => {
+  const fetcher = vi.fn().mockResolvedValue(Response.json({value:1,extra:true}));
+  vi.stubGlobal('fetch', fetcher);
+  expect(await api('/x',z.object({value:z.number()}),{method:'POST',body:{a:1},idempotencyKey:'one'})).toEqual({value:1});
+  expect(fetcher.mock.calls[0]?.[1]).toMatchObject({credentials:'same-origin',headers:{'Idempotency-Key':'one','Content-Type':'application/json'}});
+});
+test('API error keeps status code and message', async () => {
+  vi.stubGlobal('fetch',vi.fn().mockResolvedValue(Response.json({error:{code:'bad',message:'wrong'}},{status:400})));
+  await expect(api('/x',z.string())).rejects.toMatchObject({status:400,code:'bad',message:'wrong'});
+});
+test('network failure becomes network_error',async () => {
+  vi.stubGlobal('fetch',vi.fn().mockRejectedValue(new Error('offline')));
+  await expect(api('/x',z.string())).rejects.toMatchObject({status:0,code:'network_error'});
+});
+test('schema mismatch logs and becomes unexpected_response',async () => {
+  const logged = vi.spyOn(console,'error').mockImplementation(()=>{});
+  vi.stubGlobal('fetch',vi.fn().mockResolvedValue(Response.json({new_status:'unknown'})));
+  await expect(api('/x',z.string())).rejects.toMatchObject({status:0,code:'unexpected_response'});
+  expect(logged).toHaveBeenCalled();
+});
+test('401 calls handler except on login',async () => {
+  const handler = vi.fn(); setUnauthorizedHandler(handler);
+  vi.stubGlobal('fetch',vi.fn().mockImplementation(()=>Promise.resolve(Response.json({error:{code:'unauthorized',message:'expired'}},{status:401}))));
+  await expect(api('/v1/credits',z.string())).rejects.toThrow();
+  expect(handler).toHaveBeenCalledTimes(1);
+  await expect(api('/auth/login',z.string())).rejects.toThrow();
+  expect(handler).toHaveBeenCalledTimes(1);
+});
