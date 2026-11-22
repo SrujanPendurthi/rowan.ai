@@ -22,6 +22,7 @@ export const account = {user:{id:'00000000-0000-4000-8000-000000000001',email:'a
 export const json = (body: unknown, status = 200) => Response.json(body, {status});
 export const sessionRoutes = {
   'GET /api/v1/buy-boxes': () => json({buy_boxes:[]}),
+  'GET /api/v1/review-queue': () => json({candidates:[]}),
   'GET /api/me': () => json(account),
   'GET /api/v1/credits': () => json({available:{rollover:0,included:0,topup:100},total:100,month_to_date:{spent:0,cap:100}}),
 };
