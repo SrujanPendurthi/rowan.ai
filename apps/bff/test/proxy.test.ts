@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import http from 'node:http';
+import { Socket } from 'node:net';
 import type { TestContext } from 'node:test';
 import test from 'node:test';
 import pg from 'pg';
@@ -42,11 +43,11 @@ async function fakeCore(t: TestContext, status = 200, body: string | Buffer = ''
   return { requests, server, url: `http://127.0.0.1:${address.port}` };
 }
 
-async function clientFor(t: TestContext, coreUrl: string, fetchImpl?: typeof fetch) {
+async function clientFor(t: TestContext, coreUrl: string, fetchImpl?: typeof fetch, billingEnabled = false) {
   // No connection is opened. Any accidental DB lookup fails against the unused port.
   const pool = new pg.Pool({ connectionString: config.databaseUrl });
   t.after(() => pool.end());
-  return startApp(t, { pool, config: { ...config, coreUrl }, ...(fetchImpl ? { fetch: fetchImpl } : {}) });
+  return startApp(t, { pool, config: { ...config, coreUrl, billingEnabled }, ...(fetchImpl ? { fetch: fetchImpl } : {}) });
 }
 
 test('proxy preserves path, query, JSON bytes, status, and allowed headers only', async (t) => {
@@ -212,4 +213,167 @@ test('proxy passes redacted fields header', async (t) => {
   const client = await clientFor(t, core.url);
   const response = await client.request('GET', '/api/v1/exports', {headers:cookie});
   assert.equal(response.headers.get('X-Rowan-Redacted-Fields'), 'revenue_cents');
+});
+
+const webhookHeaders = {
+  'Stripe-Signature': 't=1800000000,v1=fake',
+  'Content-Type': 'application/json; charset=UTF-8',
+};
+
+test('Stripe webhook is off by default and only test mode opts in', async (t) => {
+  const disabled = await clientFor(t, config.coreUrl, async () => {
+    assert.fail('disabled billing must not contact core');
+  });
+  const response = await disabled.request('POST', '/stripe/webhook', { origin: null, body: '{ }', headers: webhookHeaders });
+  assert.equal(response.status, 503);
+  assert.deepEqual(await response.json(), { error: { code: 'billing_unavailable', message: 'billing unavailable' } });
+  assert.equal(config.billingEnabled, false);
+  for (const mode of ['off', 'live', 'test']) {
+    const cfg = loadConfig({
+      DATABASE_URL: config.databaseUrl, ROWAN_CORE_URL: config.coreUrl, ROWAN_WEB_ORIGIN: config.webOrigin,
+      ROWAN_BILLING: mode,
+    });
+    assert.equal(cfg.billingEnabled, mode === 'test');
+  }
+});
+
+test('Stripe webhook forwards raw bytes and only required headers without session or Origin', async (t) => {
+  const core = await fakeCore(t, 400, '{"error":{"code":"invalid_request"}}', {
+    'Content-Type': 'application/json', 'Set-Cookie': 'unexpected=1',
+  });
+  const client = await clientFor(t, core.url, undefined, true);
+  const raw = Buffer.concat([Buffer.from(' { "amount" : 1 }\r\n'), Buffer.from([0xff, 0x00])]);
+  const response = await client.request('POST', '/stripe/webhook', {
+    origin: null, body: raw, headers: webhookHeaders,
+  });
+  assert.equal(response.status, 400);
+  assert.equal(await response.text(), '{"error":{"code":"invalid_request"}}');
+  assert.equal(response.headers.get('set-cookie'), null);
+  assert.equal(core.requests.length, 1);
+  const request = core.requests[0]!;
+  assert.equal(request.method, 'POST');
+  assert.equal(request.url, '/stripe/webhook');
+  assert.deepEqual(request.body, raw);
+  assert.equal(request.headers['stripe-signature'], webhookHeaders['Stripe-Signature']);
+  assert.equal(request.headers['content-type'], webhookHeaders['Content-Type']);
+  const extra = await client.request('POST', '/stripe/webhook', {
+    origin: 'https://foreign.example', body: raw,
+    headers: { ...webhookHeaders, ...cookie, Authorization: 'Bearer private', 'Idempotency-Key': 'private' },
+  });
+  assert.equal(extra.status, 400);
+  const extraForward = core.requests[1]!;
+  for (const name of ['authorization', 'cookie', 'origin', 'idempotency-key']) {
+    assert.equal(extraForward.headers[name], undefined);
+  }
+});
+
+test('Stripe webhook rejects aliases, other methods and unsigned requests while browser guards still apply', async (t) => {
+  const core = await fakeCore(t);
+  const client = await clientFor(t, core.url, undefined, true);
+  for (const path of ['/stripe/webhook/', '/stripe/%77ebhook', '/api/stripe/webhook']) {
+    const response = await client.request('POST', path, { headers: webhookHeaders, origin: null });
+    assert.equal(response.status, path.startsWith('/api/') ? 403 : 404);
+  }
+  for (const method of ['GET', 'HEAD', 'PUT', 'OPTIONS']) {
+    assert.equal((await client.request(method, '/stripe/webhook', { headers: webhookHeaders, origin: null })).status, 404);
+  }
+  const unsigned = await client.request('POST', '/stripe/webhook', { origin: null });
+  assert.equal(unsigned.status, 400);
+  assert.deepEqual(await unsigned.json(), { error: { code: 'invalid_request', message: 'invalid request' } });
+  assert.equal((await client.request('POST', '/api/v1/exports', { headers: webhookHeaders })).status, 401);
+  for (const origin of [null, 'https://foreign.example']) {
+    assert.equal((await client.request('POST', '/api/v1/exports', { headers: { ...webhookHeaders, ...cookie }, origin })).status, 403);
+  }
+  assert.equal(core.requests.length, 0);
+});
+
+test('Stripe webhook enforces the 256 KiB body limit for both declared and streamed lengths', async (t) => {
+  const core = await fakeCore(t);
+  const client = await clientFor(t, core.url, undefined, true);
+  const limit = 256 * 1024;
+  const boundary = Buffer.alloc(limit, 0xff);
+  const accepted = await client.request('POST', '/stripe/webhook', { headers: webhookHeaders, body: boundary, origin: null });
+  assert.equal(accepted.status, 200);
+  assert.deepEqual(core.requests[0]!.body, boundary);
+  const oversized = await client.request('POST', '/stripe/webhook', { headers: webhookHeaders, body: Buffer.alloc(limit + 1) });
+  assert.equal(oversized.status, 413);
+  assert.deepEqual(await oversized.json(), { error: { code: 'payload_too_large', message: 'payload too large' } });
+
+  const pool = new pg.Pool();
+  t.after(() => pool.end());
+  const app = createApp({ pool, config: { ...config, billingEnabled: true }, fetch: async () => {
+    assert.fail('oversized chunked request must not contact core');
+  } });
+  const req = new http.IncomingMessage(new Socket());
+  req.method = 'POST';
+  req.url = '/stripe/webhook';
+  req.headersDistinct = { 'stripe-signature': [webhookHeaders['Stripe-Signature']], 'transfer-encoding': ['chunked'] };
+  const res = new http.ServerResponse(req);
+  const ended = Promise.withResolvers<number>();
+  t.mock.method(res, 'end', () => { ended.resolve(res.statusCode); return res; });
+  app(req, res);
+  req.push(boundary);
+  req.push(Buffer.alloc(1));
+  req.push(null);
+  assert.equal(await ended.promise, 413);
+  assert.equal(core.requests.length, 1);
+});
+
+test('Stripe webhook does not dispatch a raw path with dot segments', async (t) => {
+  const pool = new pg.Pool();
+  t.after(() => pool.end());
+  const app = createApp({ pool, config: { ...config, billingEnabled: true }, fetch: async () => {
+    assert.fail('a normalized path must not dispatch the webhook');
+  } });
+  const req = new http.IncomingMessage(new Socket());
+  req.method = 'POST';
+  req.url = '/alias/../stripe/webhook';
+  req.headersDistinct = { 'stripe-signature': [webhookHeaders['Stripe-Signature']] };
+  req.push(null);
+  const res = new http.ServerResponse(req);
+  const ended = Promise.withResolvers<number>();
+  t.mock.method(res, 'end', () => { ended.resolve(res.statusCode); return res; });
+  app(req, res);
+  assert.equal(await ended.promise, 404);
+});
+
+test('Stripe webhook forward has a deadline and suppresses sensitive fetch errors', async (t) => {
+  const log = t.mock.method(console, 'error', () => {});
+  const timeout = t.mock.method(AbortSignal, 'timeout', (ms: number) => {
+    assert.equal(ms, 30_000);
+    return AbortSignal.abort(new Error('private webhook payload and signature'));
+  });
+  const client = await clientFor(t, config.coreUrl, async (_input, init) => {
+    assert.equal(init?.redirect, 'error');
+    assert.ok(init?.signal?.aborted);
+    init.signal.throwIfAborted();
+    throw new Error('unreachable');
+  }, true);
+  const response = await client.request('POST', '/stripe/webhook', { headers: webhookHeaders, body: '{ }' });
+  assert.equal(response.status, 502);
+  assert.deepEqual(await response.json(), { error: { code: 'core_unavailable', message: 'core service unavailable' } });
+  assert.equal(timeout.mock.callCount(), 1);
+  assert.equal(log.mock.callCount(), 0);
+});
+
+test('Stripe webhook limits in-flight forwards and releases slots', { timeout: 5000 }, async (t) => {
+  const full = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  t.after(() => release.resolve());
+  let calls = 0;
+  const client = await clientFor(t, config.coreUrl, async () => {
+    if (++calls === 16) full.resolve();
+    await release.promise;
+    return new Response(null, { status: 200 });
+  }, true);
+  const send = () => client.request('POST', '/stripe/webhook', { headers: webhookHeaders, origin: null });
+  const admitted = Promise.all(Array.from({ length: 16 }, send));
+  await full.promise;
+  const overflow = await send();
+  assert.equal(overflow.status, 429);
+  assert.equal(overflow.headers.get('retry-after'), '1');
+  assert.equal(calls, 16);
+  release.resolve();
+  for (const response of await admitted) assert.equal(response.status, 200);
+  assert.equal((await send()).status, 200);
 });

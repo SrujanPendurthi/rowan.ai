@@ -1,0 +1,181 @@
+package billing
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"rowan.ai/rowan/services/core/internal/db"
+)
+
+var (
+	ErrInvalidEvent     = errors.New("invalid webhook event")
+	errStoreEvent       = errors.New("billing event insert failed")
+	errProcessEvent     = errors.New("billing event processing failed")
+	errRecordEventError = errors.New("billing event error update failed")
+)
+
+// Event contains the verified Stripe snapshot event. Payload contains its original bytes.
+type Event struct {
+	ID, Type string
+	Payload  []byte
+}
+
+// Processor applies an event's effects using the supplied transaction.
+// Implementations must return nil for unknown event types and keep effects within tx.
+type Processor interface {
+	Process(context.Context, pgx.Tx, Event) error
+}
+
+type Intake struct {
+	pool      *pgxpool.Pool
+	secrets   []string
+	processor Processor
+}
+
+// NewIntake uses a no-op processor when processor is nil.
+func NewIntake(pool *pgxpool.Pool, secrets []string, processor Processor) *Intake {
+	return &Intake{pool: pool, secrets: append([]string(nil), secrets...), processor: processor}
+}
+
+// Receive verifies a delivery, durably stores its event, then attempts processing.
+func (i *Intake) Receive(ctx context.Context, payload []byte, header string, now time.Time) error {
+	if err := VerifySignature(payload, header, i.secrets, now); err != nil {
+		return ErrInvalidEvent
+	}
+	event, err := decodeEvent(payload)
+	if err != nil {
+		return err
+	}
+	if err := i.store(ctx, event, now); err != nil {
+		return err
+	}
+	return i.process(ctx, event.ID)
+}
+
+// Intake only reads the snapshot envelope (id, type, and livemode), whose fields
+// are documented at https://docs.stripe.com/api/events/object. The current API
+// version is 2026-11-18.endive (https://docs.stripe.com/api/versioning).
+// The endpoint's configured version determines data; intake treats it as opaque.
+func decodeEvent(payload []byte) (Event, error) {
+	if !utf8.Valid(payload) {
+		return Event{}, ErrInvalidEvent
+	}
+	dec := json.NewDecoder(bytes.NewReader(payload))
+	if start, err := dec.Token(); err != nil || start != json.Delim('{') {
+		return Event{}, ErrInvalidEvent
+	}
+	var event Event
+	var testMode bool
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return Event{}, ErrInvalidEvent
+		}
+		switch key {
+		case "id", "type":
+			field := &event.ID
+			if key == "type" {
+				field = &event.Type
+			}
+			if *field != "" || dec.Decode(field) != nil || *field == "" || strings.ContainsRune(*field, 0) {
+				return Event{}, ErrInvalidEvent
+			}
+		case "livemode":
+			var live *bool
+			if testMode || dec.Decode(&live) != nil || live == nil || *live {
+				return Event{}, ErrInvalidEvent
+			}
+			testMode = true
+		default:
+			if err := dec.Decode(new(json.RawMessage)); err != nil {
+				return Event{}, ErrInvalidEvent
+			}
+		}
+	}
+	if end, err := dec.Token(); err != nil || end != json.Delim('}') {
+		return Event{}, ErrInvalidEvent
+	}
+	if _, err := dec.Token(); err != io.EOF || event.ID == "" || event.Type == "" || !testMode {
+		return Event{}, ErrInvalidEvent
+	}
+	event.Payload = payload
+	return event, nil
+}
+
+func (i *Intake) store(ctx context.Context, event Event, now time.Time) error {
+	// Commit intake before processing so a crash leaves a pending event.
+	// Check JSONB compatibility without raising a cast error that can include
+	// fragments of the payload in PostgreSQL diagnostics.
+	var valid bool
+	err := i.pool.QueryRow(ctx, `WITH incoming AS (
+		SELECT convert_from($3::bytea, 'UTF8') AS body
+	), checked AS (
+		SELECT body, pg_input_is_valid(body, 'jsonb') AS valid FROM incoming
+	), stored AS (
+		INSERT INTO billing_events (event_id, type, payload, raw_payload, received_at)
+		SELECT $1::text, $2::text, body::jsonb, $3, $4::timestamptz FROM checked WHERE valid
+		ON CONFLICT (event_id) DO NOTHING
+	)
+	SELECT valid FROM checked`, event.ID, event.Type, event.Payload, now).Scan(&valid)
+	if err != nil {
+		return errStoreEvent
+	}
+	if !valid {
+		return ErrInvalidEvent
+	}
+	return nil
+}
+
+func (i *Intake) process(ctx context.Context, id string) error {
+	err := db.InTx(ctx, i.pool, func(tx pgx.Tx) error {
+		event := Event{ID: id}
+		// Read the original payload under the lock, including after a crash or retry.
+		err := tx.QueryRow(ctx, `SELECT type, raw_payload FROM billing_events
+			WHERE event_id=$1 AND processed_at IS NULL FOR UPDATE`, id).Scan(&event.Type, &event.Payload)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil // The concurrent winner already committed.
+		}
+		if err != nil {
+			return err
+		}
+		if err := i.apply(ctx, tx, event); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `UPDATE billing_events SET processed_at=clock_timestamp(), error=NULL WHERE event_id=$1`, id)
+		return err
+	})
+	if err == nil {
+		return nil
+	}
+	// The failed transaction rolled back before recording a safe error. A
+	// successful concurrent retry clears it or makes this update a no-op.
+	recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	if _, err := i.pool.Exec(recordCtx, `UPDATE billing_events SET error=$2
+		WHERE event_id=$1 AND processed_at IS NULL`, id, "processing_failed"); err != nil {
+		return errRecordEventError
+	}
+	return errProcessEvent
+}
+
+func (i *Intake) apply(ctx context.Context, tx pgx.Tx, event Event) (err error) {
+	// A processor may include event data in an error or panic. Keep both private.
+	defer func() {
+		if recover() != nil {
+			err = errProcessEvent
+		}
+	}()
+	if i.processor != nil && i.processor.Process(ctx, tx, event) != nil {
+		return errProcessEvent
+	}
+	return nil
+}

@@ -11,11 +11,13 @@ import (
 	"log/slog"
 	"net/http"
 	"runtime/debug"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"rowan.ai/rowan/services/core/internal/billing"
 	"rowan.ai/rowan/services/core/internal/enrich"
 	"rowan.ai/rowan/services/core/internal/evaluate"
 	"rowan.ai/rowan/services/core/internal/export"
@@ -26,10 +28,12 @@ import (
 const maxBodyBytes = 1 << 20
 
 type Deps struct {
-	Pool        *pgxpool.Pool
-	Enrich      *enrich.Service
-	ArtifactDir string
-	Now         func() time.Time
+	Pool             *pgxpool.Pool
+	Enrich           *enrich.Service
+	ArtifactDir      string
+	Now              func() time.Time
+	BillingSecrets   []string
+	BillingProcessor billing.Processor
 }
 
 type server struct {
@@ -108,7 +112,16 @@ func New(deps Deps) http.Handler {
 	route("POST /v1/review-queue/{id}/resolve", true, (*server).resolveReview)
 	route("POST /v1/exports", true, (*server).exportCSV)
 	route("GET /v1/credits", false, (*server).credits)
-	return mux
+	webhook := s.billingWebhook()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path, _, _ := strings.Cut(r.RequestURI, "?")
+		// Match the original path before ServeMux can normalize or unescape it.
+		if r.Method == http.MethodPost && path == "/stripe/webhook" {
+			webhook(w, r)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
 }
 
 func (s *server) ready(w http.ResponseWriter, r *http.Request) {

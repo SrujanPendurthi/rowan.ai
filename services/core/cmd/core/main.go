@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -28,6 +29,19 @@ import (
 // Allow 30s to read the request, 10m for the handler, 30s for the last lookup
 // store, 2m to settle, and 40s for transaction cleanup and response persistence.
 const shutdownGrace = 13*time.Minute + 40*time.Second
+
+// Only test mode can opt in. Secrets are comma-separated to support rotation.
+func billingWebhookSecrets(mode, configured string) []string {
+	var secrets []string
+	if mode == "test" {
+		for secret := range strings.SplitSeq(configured, ",") {
+			if secret = strings.TrimSpace(secret); secret != "" {
+				secrets = append(secrets, secret)
+			}
+		}
+	}
+	return secrets
+}
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -77,8 +91,11 @@ func run(ctx context.Context) error {
 		Limiter:  rate.NewLimiter(5, 5),
 		CacheTTL: 30 * 24 * time.Hour, Now: time.Now}
 	srv := &http.Server{
-		Addr:              ":" + port,
-		Handler:           api.New(api.Deps{Pool: pool, Enrich: svc, ArtifactDir: artifactDir, Now: time.Now}),
+		Addr: ":" + port,
+		Handler: api.New(api.Deps{
+			Pool: pool, Enrich: svc, ArtifactDir: artifactDir, Now: time.Now,
+			BillingSecrets: billingWebhookSecrets(os.Getenv("ROWAN_BILLING"), os.Getenv("ROWAN_STRIPE_WEBHOOK_SECRETS")),
+		}),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		// Keep the write deadline longer than the request drain budget.

@@ -9,6 +9,7 @@ export type Config = {
   webOrigin: string;
   port: number;
   cookieSecure: boolean;
+  billingEnabled: boolean;
   mail: { mode: 'off' } | { mode: 'file'; directory: string };
 };
 
@@ -52,6 +53,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
     webOrigin: result.data.ROWAN_WEB_ORIGIN,
     port: result.data.PORT,
     cookieSecure: result.data.ROWAN_COOKIE_SECURE,
+    billingEnabled: env.ROWAN_BILLING === 'test',
     mail,
   };
 }

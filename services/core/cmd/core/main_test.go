@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -17,6 +18,19 @@ import (
 	"rowan.ai/rowan/services/core/internal/resolver"
 	"rowan.ai/rowan/services/core/internal/testdb"
 )
+
+func TestBillingWebhookSecretsOnlyInTestMode(t *testing.T) {
+	const configured = "old, , new"
+	for _, mode := range []string{"", "off", "live", "unknown"} {
+		if len(billingWebhookSecrets(mode, configured)) != 0 {
+			t.Errorf("billing accepted mode %q", mode)
+		}
+	}
+	if len(billingWebhookSecrets("test", " , ")) != 0 ||
+		!slices.Equal(billingWebhookSecrets("test", configured), []string{"old", "new"}) {
+		t.Fatal("test billing did not parse the configured rotation secrets")
+	}
+}
 
 func TestShutdownDrainsEnrichmentAndReplayDoesNotChargeAgain(t *testing.T) {
 	pool := testdb.New(t)

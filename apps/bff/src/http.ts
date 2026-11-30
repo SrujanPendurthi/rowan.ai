@@ -24,7 +24,7 @@ export function sendError(res: ServerResponse, status: number, code: string, mes
   sendJSON(res, status, { error: { code, message } }, headers);
 }
 
-export async function readBody(req: IncomingMessage): Promise<Buffer> {
+export async function readBody(req: IncomingMessage, limit = 1_048_576): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let size = 0;
   // Keep the socket alive after a size rejection so the caller can send a 413.
@@ -32,7 +32,7 @@ export async function readBody(req: IncomingMessage): Promise<Buffer> {
     const value: unknown = chunk;
     if (!Buffer.isBuffer(value)) throw new BadRequestError('invalid request body');
     size += value.length;
-    if (size > 1_048_576) {
+    if (size > limit) {
       req.resume();
       throw new PayloadTooLargeError();
     }

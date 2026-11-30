@@ -3,7 +3,7 @@ import type http from 'node:http';
 import { authRoutes } from './auth/routes.ts';
 import { accountRoutes } from './auth/reset.ts';
 import { keysRoutes } from './keys/routes.ts';
-import { proxyRoutes } from './proxy.ts';
+import { proxyRoutes, stripeWebhookForward } from './proxy.ts';
 import type pg from 'pg';
 import type { Config } from './config.ts';
 import type { Mailer } from './mail.ts';
@@ -73,8 +73,14 @@ export function createApp(deps: Deps): http.RequestListener {
     ...keysRoutes(deps),
     ...proxyRoutes(deps),
   ];
+  const webhook = stripeWebhookForward(deps);
   return (req, res) => {
     void (async () => {
+      // Match the raw path so URL normalization cannot open another route.
+      if (req.method === 'POST' && req.url?.split('?', 1)[0] === '/stripe/webhook') {
+        await webhook(req, res);
+        return;
+      }
       let path: string;
       try {
         path = new URL(req.url ?? '/', 'http://localhost').pathname;
