@@ -70,8 +70,9 @@ func run(ctx context.Context) error {
 		Handler:           api.New(api.Deps{Pool: pool, Enrich: svc, ArtifactDir: artifactDir, Now: time.Now}),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
-		// Above the API's 10m idempotent-handler deadline so slow handlers can still write their response.
-		WriteTimeout: 11 * time.Minute,
+		// Covers the 10m handler budget, 30s last lookup write, 2m settlement,
+		// transaction cleanup, response persistence, and HTTP read time.
+		WriteTimeout: 14 * time.Minute,
 		IdleTimeout:  120 * time.Second,
 	}
 	go sweep(ctx, pool)

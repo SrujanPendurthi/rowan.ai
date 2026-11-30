@@ -20,10 +20,13 @@ import (
 // between finishing work and storing the response is recovered by the handler's own idempotency.
 const staleAfter = 15 * time.Minute
 
-// handlerTimeout bounds every idempotent handler so a live owner is never older than staleAfter.
-// ponytail: couples with enrich runTimeout (10m) and staleAfter (15m); keep handlerTimeout < staleAfter,
-// and the server WriteTimeout above handlerTimeout.
+// handlerTimeout bounds the claim and handler work, including enrichment lookups.
+// Enrichment may then spend 30s persisting the last lookup and 2m settling credits.
+// Keep that total plus transaction cleanup and response persistence below staleAfter
+// and the server WriteTimeout.
 const handlerTimeout = 10 * time.Minute
+
+const idempotencyWriteTimeout = 5 * time.Second
 
 type stored struct {
 	hash    []byte
@@ -45,6 +48,9 @@ func (s *server) idempotent(c *call, h handlerFunc) response {
 	}
 	sum := sha256.Sum256([]byte(c.r.Method + "\n" + c.r.URL.Path + "\n" + string(c.body)))
 	hash := sum[:]
+	ctx, cancel := context.WithTimeout(c.r.Context(), handlerTimeout)
+	defer cancel()
+	c.r = c.r.WithContext(ctx)
 	replay, claimed, owned, err := s.claim(c, key, hash)
 	if err != nil {
 		return mapError(err)
@@ -52,9 +58,6 @@ func (s *server) idempotent(c *call, h handlerFunc) response {
 	if !owned {
 		return replay
 	}
-	ctx, cancel := context.WithTimeout(c.r.Context(), handlerTimeout)
-	defer cancel()
-	c.r = c.r.WithContext(ctx)
 	finished := false
 	defer func() {
 		if !finished {
@@ -75,8 +78,11 @@ func (s *server) idempotent(c *call, h handlerFunc) response {
 func (s *server) store(c *call, key string, claimed time.Time, resp response) {
 	headers, err := json.Marshal(resp.headers)
 	if err == nil {
+		// A settled run can return after handlerTimeout or a client disconnect.
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(c.ctx()), idempotencyWriteTimeout)
+		defer cancel()
 		var tag pgconn.CommandTag
-		tag, err = s.Pool.Exec(context.WithoutCancel(c.ctx()), `UPDATE idempotency_records
+		tag, err = s.Pool.Exec(ctx, `UPDATE idempotency_records
 			SET state='done', status_code=$3, response_body=$4, response_headers=$5
 			WHERE workspace_id=$1 AND key=$2 AND created_at=$6`, c.key.WorkspaceID, key, resp.status, resp.body, headers, claimed)
 		if err == nil && tag.RowsAffected() == 0 {
@@ -91,7 +97,9 @@ func (s *server) store(c *call, key string, claimed time.Time, resp response) {
 
 // release deletes the record only if the caller still owns it (created_at fences a superseded owner).
 func (s *server) release(c *call, key string, claimed time.Time) {
-	tag, err := s.Pool.Exec(context.WithoutCancel(c.ctx()), `DELETE FROM idempotency_records
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(c.ctx()), idempotencyWriteTimeout)
+	defer cancel()
+	tag, err := s.Pool.Exec(ctx, `DELETE FROM idempotency_records
 		WHERE workspace_id=$1 AND key=$2 AND created_at=$3`, c.key.WorkspaceID, key, claimed)
 	if err != nil {
 		slog.Error("release idempotency record", "err", err)

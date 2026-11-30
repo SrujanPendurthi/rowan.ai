@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"fmt"
 	"net/http/httptest"
 	"strconv"
@@ -294,4 +295,30 @@ func TestRunCandidateCap400(t *testing.T) {
 		t.Fatalf("message %q does not name the cap", msg)
 	}
 	wantError(t, e.do("POST", "/v1/enrichment/quote", token, "", cand{"candidates": big}), 400, "invalid_request")
+}
+
+func TestIdempotentStoresResponseAfterHandlerDeadline(t *testing.T) {
+	e := newEnv(t)
+	ws := e.workspace(ledger.Solo)
+	s := &server{Deps: Deps{Pool: e.pool}}
+	newCall := func() *call {
+		req := httptest.NewRequest("POST", "/v1/enrichment/run", nil)
+		req.Header.Set("Idempotency-Key", "late")
+		return &call{r: req, key: apiKey{WorkspaceID: ws}, now: e.clock()}
+	}
+	calls := 0
+	h := func(_ *server, c *call) (response, error) {
+		calls++
+		// Simulate a handler that settled after its request deadline.
+		expired, cancel := context.WithTimeout(c.ctx(), 0)
+		defer cancel()
+		c.r = c.r.WithContext(expired)
+		return jsonResponse(200, map[string]string{"status": "completed"}), nil
+	}
+	first := s.idempotent(newCall(), h)
+	replay := s.idempotent(newCall(), h)
+	if first.status != 200 || replay.status != 200 || replay.headers["Idempotent-Replay"] != "true" ||
+		string(first.body) != string(replay.body) || calls != 1 {
+		t.Fatalf("first=%+v replay=%+v handler calls=%d", first, replay, calls)
+	}
 }

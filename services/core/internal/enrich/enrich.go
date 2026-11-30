@@ -35,10 +35,10 @@ var (
 const MaxCandidates = 500
 
 const (
-	// The lookup deadline starts before the claim. The settlement deadline allows
-	// time to persist an in-flight answer and settle after the lookup deadline.
-	runTimeout    = 10 * time.Minute
-	settleTimeout = 30 * time.Second
+	runTimeout         = 10 * time.Minute
+	storeLookupTimeout = 30 * time.Second
+	settleTimeout      = 2 * time.Minute
+	cleanupTimeout     = 5 * time.Second
 )
 
 type Candidate struct {
@@ -64,6 +64,8 @@ type Service struct {
 	Limiter  *rate.Limiter
 	CacheTTL time.Duration
 	Now      func() time.Time
+
+	storeTimeout time.Duration // zero uses storeLookupTimeout
 }
 
 type RunResult struct {
@@ -162,7 +164,7 @@ func (s *Service) Quote(ctx context.Context, workspaceID string, cs []Candidate)
 }
 
 // abandonedAfter bounds a crashed run's lease and matches the ledger.ReleaseStale window.
-// Keep runTimeout + settleTimeout below it so a new owner cannot overlap live writes.
+// Keep runTimeout + storeLookupTimeout + settleTimeout and cleanup below it.
 const abandonedAfter = 15 * time.Minute
 
 // claimNewRun creates the run and acquires its lease in one short transaction.
@@ -241,7 +243,7 @@ func (s *Service) claimRun(ctx context.Context, workspaceID, idemKey, buyBoxID s
 
 // releaseLease attempts cleanup even when the run's context has expired.
 func (s *Service) releaseLease(ctx context.Context, workspaceID, runID string) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 	defer cancel()
 	if _, err := s.Pool.Exec(ctx, `DELETE FROM enrichment_leases WHERE workspace_id=$1 AND run_id=$2`, workspaceID, runID); err != nil {
 		slog.Error("release enrichment lease", "workspace_id", workspaceID, "run_id", runID, "err", err)
@@ -278,6 +280,8 @@ func (s *Service) recoverAbandoned(ctx context.Context, runID, reservationID str
 
 // dropRun deletes a run row that never reserved credits.
 func (s *Service) dropRun(ctx context.Context, runID string) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+	defer cancel()
 	if _, err := s.Pool.Exec(ctx, `DELETE FROM enrichment_runs WHERE id=$1 AND reservation_id IS NULL`, runID); err != nil {
 		return fmt.Errorf("enrich: drop run: %w", err)
 	}
@@ -307,11 +311,13 @@ func (s *Service) Run(ctx context.Context, workspaceID, apiKeyID, idemKey, buyBo
 			return RunResult{}, fmt.Errorf("enrich: buy box not in workspace: %w", ErrInvalidRequest)
 		}
 	}
-	// A disconnected client can replay the same key. Keep finalization independent
-	// of both client cancellation and the lookup deadline, within the lease lifetime.
-	finalizeCtx, cancelFinalize := context.WithTimeout(context.WithoutCancel(ctx), runTimeout+settleTimeout)
-	defer cancelFinalize()
-	ctx, cancel := context.WithTimeout(finalizeCtx, runTimeout)
+	// Keep the caller's lookup deadline (including time spent in the API before Run).
+	// A disconnected client can replay the key, so a disconnect alone does not stop the run.
+	deadline := time.Now().Add(runTimeout)
+	if callerDeadline, ok := ctx.Deadline(); ok && callerDeadline.Before(deadline) {
+		deadline = callerDeadline
+	}
+	ctx, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
 	defer cancel()
 	runID, stored, err := s.claimRun(ctx, workspaceID, idemKey, buyBoxID, cs)
 	if runID != "" {
@@ -319,14 +325,14 @@ func (s *Service) Run(ctx context.Context, workspaceID, apiKeyID, idemKey, buyBo
 	}
 	if err != nil {
 		if runID != "" {
-			err = errors.Join(err, s.dropRun(finalizeCtx, runID))
+			err = errors.Join(err, s.dropRun(ctx, runID))
 		}
 		return RunResult{}, err
 	}
 	if stored != nil {
 		return *stored, nil
 	}
-	return s.execute(ctx, finalizeCtx, workspaceID, apiKeyID, idemKey, runID, cs)
+	return s.execute(ctx, deadline, workspaceID, apiKeyID, idemKey, runID, cs)
 }
 
 // group is one distinct lookup: the first candidate plus how many refs share its identity.
@@ -352,7 +358,7 @@ func groupByIdentity(workspaceID string, cs []Candidate) []group {
 	return out
 }
 
-func (s *Service) execute(ctx, finalizeCtx context.Context, workspaceID, apiKeyID, idemKey, runID string, cs []Candidate) (RunResult, error) {
+func (s *Service) execute(ctx context.Context, lookupDeadline time.Time, workspaceID, apiKeyID, idemKey, runID string, cs []Candidate) (RunResult, error) {
 	now := s.now()
 	groups := groupByIdentity(workspaceID, cs)
 	keys := make([]string, len(groups))
@@ -361,7 +367,7 @@ func (s *Service) execute(ctx, finalizeCtx context.Context, workspaceID, apiKeyI
 	}
 	cached, err := s.freshCache(ctx, keys, now)
 	if err != nil {
-		return RunResult{}, errors.Join(err, s.dropRun(finalizeCtx, runID))
+		return RunResult{}, errors.Join(err, s.dropRun(ctx, runID))
 	}
 	var billable, hitCached []group
 	res := RunResult{RunID: runID, Companies: []string{}}
@@ -383,13 +389,15 @@ func (s *Service) execute(ctx, finalizeCtx context.Context, workspaceID, apiKeyI
 			err = fmt.Errorf("enrich: reservation for key already settled: %w", ledger.ErrIdempotencyConflict)
 		}
 		if err != nil {
-			return RunResult{}, errors.Join(err, s.dropRun(finalizeCtx, runID))
+			return RunResult{}, errors.Join(err, s.dropRun(ctx, runID))
 		}
 		res.ReservationID = r.ID
 		// Persist the link at once so a crash leaves a recoverable row.
 		if _, err := s.Pool.Exec(ctx, `UPDATE enrichment_runs SET reservation_id=$2 WHERE id=$1`, runID, r.ID); err != nil {
-			_, refundErr := ledger.Settle(finalizeCtx, s.Pool, r.ID, 0, now)
-			return RunResult{}, errors.Join(fmt.Errorf("enrich: link reservation: %w", err), refundErr, s.dropRun(finalizeCtx, runID))
+			settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleTimeout)
+			defer cancel()
+			_, refundErr := ledger.Settle(settleCtx, s.Pool, r.ID, 0, now)
+			return RunResult{}, errors.Join(fmt.Errorf("enrich: link reservation: %w", err), refundErr, s.dropRun(ctx, runID))
 		}
 	}
 	companies := map[string]struct{}{}
@@ -414,6 +422,10 @@ func (s *Service) execute(ctx, finalizeCtx context.Context, workspaceID, apiKeyI
 		res.Cached += g.n
 		cachedHits++
 	}
+	storeBudget := s.storeTimeout
+	if storeBudget == 0 {
+		storeBudget = storeLookupTimeout
+	}
 	for _, g := range billable {
 		if runErr != nil {
 			break
@@ -436,8 +448,15 @@ func (s *Service) execute(ctx, finalizeCtx context.Context, workspaceID, apiKeyI
 			lookupFailed++
 			continue
 		}
-		// A delivered answer is persisted even if ctx was canceled during the lookup.
-		ids, err := s.storeLookup(finalizeCtx, workspaceID, g.key, recs, s.now())
+		// Finish persisting an in-flight answer after the lookup deadline. Each
+		// write gets its own cap and may use at most one store budget past that deadline.
+		storeDeadline := lookupDeadline.Add(storeBudget)
+		if perLookup := time.Now().Add(storeBudget); perLookup.Before(storeDeadline) {
+			storeDeadline = perLookup
+		}
+		storeCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), storeDeadline)
+		ids, err := s.storeLookup(storeCtx, workspaceID, g.key, recs, s.now())
+		cancel()
 		switch {
 		case err != nil:
 			res.Failed += g.n
@@ -451,11 +470,13 @@ func (s *Service) execute(ctx, finalizeCtx context.Context, workspaceID, apiKeyI
 		}
 	}
 	res.Unprocessed = len(cs) - (res.Hits + res.ZeroHits + res.Failed + res.Cached)
-	return s.finish(finalizeCtx, res, companies, len(billable), lookupHits, lookupFailed, cachedHits, runErr)
+	return s.finish(ctx, res, companies, len(billable), lookupHits, lookupFailed, cachedHits, runErr)
 }
 
-// finish settles credits and finalizes the run row on the separate finalization deadline.
+// finish starts a fresh settlement budget after all lookup writes have returned.
 func (s *Service) finish(ctx context.Context, res RunResult, companies map[string]struct{}, billable, lookupHits, billableFailed, cachedHits int, runErr error) (RunResult, error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleTimeout)
+	defer cancel()
 	if res.ReservationID != "" {
 		settled, err := ledger.Settle(ctx, s.Pool, res.ReservationID, int64(lookupHits), s.now())
 		switch {

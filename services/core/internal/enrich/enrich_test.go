@@ -688,3 +688,50 @@ func TestFinishDoesNotOverwriteFinalizedRun(t *testing.T) {
 	}
 	assertInvariants(t, pool, ws)
 }
+
+func TestRunSettlesAfterLookupWriteTimeout(t *testing.T) {
+	pool := testdb.New(t)
+	ws := seedWorkspace(t, pool, ledger.Solo)
+	fund(t, pool, ws, 10)
+	cs := cands(2)
+	p := hitProvider(cs, nil, nil)
+	p.OnLookup = func(ctx context.Context, c Candidate) {
+		if c.Ref == "c2" {
+			<-ctx.Done() // Deliver an in-flight answer at the lookup deadline.
+		}
+	}
+	svc := newService(pool, p)
+	svc.storeTimeout = 250 * time.Millisecond
+	// Stall only the second cache write, after its resolver writes but before commit.
+	if _, err := pool.Exec(t.Context(), `
+		CREATE FUNCTION slow_second_lookup() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			IF NEW.payload #>> '{0,ExternalRef}' = 'c2' THEN
+				PERFORM pg_sleep(1);
+			END IF;
+			RETURN NEW;
+		END;
+		$$;
+		CREATE TRIGGER slow_lookup BEFORE INSERT ON source_fetch_cache
+			FOR EACH ROW EXECUTE FUNCTION slow_second_lookup();
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	res, err := svc.Run(ctx, ws, "", "slow-write", "", cs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Status != "completed" || res.Hits != 1 || res.Failed != 1 || res.CreditsCommitted != 1 || res.CreditsRefunded != 1 {
+		t.Fatalf("run after lookup write timeout: %+v", res)
+	}
+	if n := scalar[int](t, pool, `SELECT count(*) FROM source_fetch_cache`); n != 1 {
+		t.Fatalf("persisted %d cache entries, want 1", n)
+	}
+	if replay := mustRun(t, svc, ws, "slow-write", "", cs); !reflect.DeepEqual(res, replay) {
+		t.Fatalf("replay = %+v, want %+v", replay, res)
+	}
+	assertInvariants(t, pool, ws)
+}
