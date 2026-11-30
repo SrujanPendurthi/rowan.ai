@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"rowan.ai/rowan/services/core/internal/db"
@@ -36,8 +37,8 @@ func Sessions(ctx context.Context, pool *pgxpool.Pool, olderThan time.Duration, 
 
 // IdempotencyRecords counts or removes old responses that back no enrichment or credit reservation.
 func IdempotencyRecords(ctx context.Context, pool *pgxpool.Pool, olderThan time.Duration, apply bool) (int64, error) {
-	if olderThan < 24*time.Hour {
-		return 0, errors.New("idempotency retention requires an age of at least 24h")
+	if olderThan < 168*time.Hour {
+		return 0, errors.New("idempotency retention requires an age of at least 168h")
 	}
 	return aged(ctx, pool, apply, time.Now().Add(-olderThan), deletion{
 		table: "idempotency_records", keys: "workspace_id, key", order: "t.created_at, t.workspace_id, t.key",
@@ -78,6 +79,9 @@ func aged(ctx context.Context, pool *pgxpool.Pool, apply bool, cutoff time.Time,
 		var n int64
 		err := db.InTx(ctx, pool, func(tx pgx.Tx) error {
 			if d.lock != "" {
+				if _, err := tx.Exec(ctx, "SET LOCAL lock_timeout = '5s'"); err != nil {
+					return fmt.Errorf("set session retention lock timeout: %w", err)
+				}
 				if _, err := tx.Exec(ctx, d.lock); err != nil {
 					return err
 				}
@@ -88,6 +92,10 @@ func aged(ctx context.Context, pool *pgxpool.Pool, apply bool, cutoff time.Time,
 		})
 		return n, err
 	})
+	var pgErr *pgconn.PgError
+	if d.lock != "" && errors.As(err, &pgErr) && pgErr.Code == "55P03" {
+		err = fmt.Errorf("session retention lock timed out after 5s; retry off-peak: %w", err)
+	}
 	return n, wrap(d.table, err)
 }
 

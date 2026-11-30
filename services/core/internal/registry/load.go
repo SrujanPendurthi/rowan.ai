@@ -95,31 +95,39 @@ func loadBatch(ctx context.Context, pool *pgxpool.Pool, meta LoadMeta, entities 
 		}
 		batch := &pgx.Batch{}
 		changes := make([]change, 0, len(entities))
-		// Within a batch the last occurrence of a key wins; earlier ones are skipped.
-		last := make(map[entityKey]int, len(entities))
+		// Only a usable public row or a tombstone with a ref can supersede an earlier row.
+		type loadRow struct {
+			index int
+			names []string
+		}
+		last := make(map[entityKey]loadRow, len(entities))
 		for i, e := range entities {
-			last[entityKey{e.SourceSystem, e.ExternalRef}] = i
+			if strings.TrimSpace(e.ExternalRef) == "" {
+				continue
+			}
+			var names []string
+			if !e.Tombstone {
+				names = normalizedNames(e)
+				if strings.TrimSpace(e.Facts.LegalName) == "" || len(names) == 0 {
+					continue
+				}
+			}
+			last[entityKey{e.SourceSystem, e.ExternalRef}] = loadRow{index: i, names: names}
 		}
 		var deleteSources, deleteRefs, suppressed, public []string
 		for i, e := range entities {
-			if last[entityKey{e.SourceSystem, e.ExternalRef}] != i {
+			key := entityKey{e.SourceSystem, e.ExternalRef}
+			row, ok := last[key]
+			if !ok || row.index != i {
 				stats.Skipped++
 				continue
 			}
 			if e.Tombstone {
 				stats.Skipped++
-				if strings.TrimSpace(e.ExternalRef) != "" {
-					deleteSources, deleteRefs = append(deleteSources, e.SourceSystem), append(deleteRefs, e.ExternalRef)
-					if e.SourceSystem == "sam" {
-						suppressed = append(suppressed, e.ExternalRef)
-					}
+				deleteSources, deleteRefs = append(deleteSources, e.SourceSystem), append(deleteRefs, e.ExternalRef)
+				if e.SourceSystem == "sam" {
+					suppressed = append(suppressed, e.ExternalRef)
 				}
-				continue
-			}
-			names := normalizedNames(e)
-			// Missing identities cannot support registry lookup or resolution.
-			if strings.TrimSpace(e.ExternalRef) == "" || strings.TrimSpace(e.Facts.LegalName) == "" || len(names) == 0 {
-				stats.Skipped++
 				continue
 			}
 			if e.SourceSystem == "sam" {
@@ -136,7 +144,6 @@ func loadBatch(ctx context.Context, pool *pgxpool.Pool, meta LoadMeta, entities 
 				return fmt.Errorf("hash registry entity %s: %w", e.ExternalRef, err)
 			}
 			hash := sha256.Sum256(canonical)
-			key := entityKey{e.SourceSystem, e.ExternalRef}
 			old, existed := stored[key]
 			if existed && bytes.Equal(old.hash, hash[:]) {
 				stats.Unchanged++
@@ -161,7 +168,7 @@ func loadBatch(ctx context.Context, pool *pgxpool.Pool, meta LoadMeta, entities 
 				snapshot_ref = EXCLUDED.snapshot_ref, source_updated_at = EXCLUDED.source_updated_at,
 				loaded_at = EXCLUDED.loaded_at
 				WHERE registry_entities.content_hash <> EXCLUDED.content_hash`,
-				e.SourceSystem, e.ExternalRef, e.Facts.LegalName, names, e.Facts.State, e.Facts.Zip,
+				e.SourceSystem, e.ExternalRef, e.Facts.LegalName, row.names, e.Facts.State, e.Facts.Zip,
 				idsJSON, encoded, hash[:], meta.FileName, meta.SnapshotRef, e.SourceUpdatedAt, meta.LoadedAt)
 			changes = append(changes, change{old: old.entity, new: e, existed: existed})
 		}

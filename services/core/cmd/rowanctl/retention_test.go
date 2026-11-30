@@ -14,7 +14,7 @@ func TestRetentionRejectsAmbiguousOrMissingOptions(t *testing.T) {
 		{"retention"},
 		{"retention", "sessions", "--apply"},
 		{"retention", "sessions", "--older-than", "0s", "--apply"},
-		{"retention", "idempotency", "--older-than", "23h", "--apply"},
+		{"retention", "idempotency", "--older-than", "167h", "--apply"},
 		{"retention", "restricted-sam", "--older-than", "48h"},
 		{"retention", "restricted-sam", "--apply"},
 		{"retention", "sessions", "--older-than", "24h", "unexpected"},
@@ -41,7 +41,7 @@ func TestRetentionCLIIsDryByDefault(t *testing.T) {
 	if _, err := pool.Exec(ctx, `WITH ws AS (
 		INSERT INTO workspaces(name,tier) VALUES ('retention','solo') RETURNING id
 	) INSERT INTO idempotency_records(workspace_id,key,request_hash,state,created_at)
-		SELECT id,'old','hash','done',now()-interval '3 days' FROM ws`); err != nil {
+		SELECT id,'old','hash','done',now()-interval '8 days' FROM ws`); err != nil {
 		t.Fatal(err)
 	}
 	for _, step := range []struct {
@@ -49,7 +49,7 @@ func TestRetentionCLIIsDryByDefault(t *testing.T) {
 	}{{"", "{\"apply\":false,\"result\":1}\n"}, {"--dry-run", "{\"apply\":false,\"result\":1}\n"},
 		{"--apply", "{\"apply\":true,\"result\":1}\n"}, {"", "{\"apply\":false,\"result\":0}\n"}} {
 		var out bytes.Buffer
-		args := []string{"retention", "idempotency", "--older-than", "24h"}
+		args := []string{"retention", "idempotency", "--older-than", "168h"}
 		if step.flag != "" {
 			args = append(args, step.flag)
 		}

@@ -108,6 +108,7 @@ Only one enrichment run per workspace executes at a time. A second run gets `409
 
 - The `Idempotency-Key` namespace is per workspace: keys are shared across all API keys in a workspace.
 - Stored responses replay for the same key and body. A different body under the same key returns `409`.
+- Operators can prune finished idempotency records with `rowanctl retention idempotency --older-than 168h --apply`. A pruned Buy-Box, export, split or review key can execute again. Run and reservation keys are never pruned.
 - Responses not stored under an idempotency key are: `402`, `403 spend_cap_exceeded`, `409 request_in_progress`, and `409 idempotency_key_reuse`; all other 4xx are stored. After fixing a stored 4xx (for example `400`), send a new key with the changed request.
 - `402` and `403 spend_cap_exceeded` are not stored, so the same key and body succeeds after a top-up or a raised cap, and is charged once.
 - A run takes at most 500 distinct candidate refs (`400 invalid_request` above that). Candidates sharing one identity are looked up and billed once.

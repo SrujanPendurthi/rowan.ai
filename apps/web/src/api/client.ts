@@ -8,6 +8,7 @@ export class ApiError extends Error {
   }
 }
 export function isIdempotencyOutcomeUnknown(error: unknown): boolean {
+  if (typeof error === 'object' && error !== null && 'name' in error && error.name === 'AbortError') return true;
   return error instanceof ApiError && (
     error.code === 'network_error' ||
     error.code === 'unexpected_response' ||

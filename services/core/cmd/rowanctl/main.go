@@ -28,9 +28,18 @@ const usage = `usage:
   rowanctl fetch sam --month MM/YYYY   (needs SAM_API_KEY)
   rowanctl retention sessions --older-than DURATION [--dry-run | --apply]
   rowanctl retention idempotency --older-than DURATION [--dry-run | --apply]
-  rowanctl retention restricted-sam [--dry-run]`
+  rowanctl retention restricted-sam [--dry-run]
+
+Idempotency retention requires at least 168h. A pruned Buy-Box, export,
+split or review key can execute again. Run and reservation keys are never pruned.`
 
 func main() {
+	if len(os.Args) == 2 && (os.Args[1] == "--help" || os.Args[1] == "-h") ||
+		len(os.Args) == 4 && os.Args[1] == "retention" && os.Args[2] == "idempotency" &&
+			(os.Args[3] == "--help" || os.Args[3] == "-h") {
+		fmt.Println(usage)
+		return
+	}
 	ctx := context.Background()
 	pool, err := db.Open(ctx, os.Getenv("DATABASE_URL"))
 	if err != nil {

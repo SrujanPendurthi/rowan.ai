@@ -1,6 +1,6 @@
 import { expect, test, vi } from 'vitest';
 import { z } from 'zod';
-import { ApiError, api, apiRaw, setUnauthorizedHandler, shouldKeepIdempotencyKey } from '../src/api/client.ts';
+import { ApiError, api, apiRaw, isIdempotencyOutcomeUnknown, setUnauthorizedHandler, shouldKeepIdempotencyKey } from '../src/api/client.ts';
 test('success parses; idempotency and JSON headers reach fetch', async () => {
   const fetcher = vi.fn().mockResolvedValue(Response.json({value:1,extra:true}));
   vi.stubGlobal('fetch', fetcher);
@@ -69,4 +69,10 @@ test('an aborted request that resolves with 401 does not expire the session', as
 
 test('a 401 leaves the key available for replay', () => {
   expect(shouldKeepIdempotencyKey(new ApiError(401, 'unauthorized', 'Authentication required'))).toBe(true);
+});
+
+test('an abort leaves the mutation outcome unknown and keeps the key', () => {
+  const error = new DOMException('Aborted', 'AbortError');
+  expect(isIdempotencyOutcomeUnknown(error)).toBe(true);
+  expect(shouldKeepIdempotencyKey(error)).toBe(true);
 });

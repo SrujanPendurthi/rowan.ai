@@ -54,6 +54,53 @@ func sliceNext(rows []Entity) func() (Entity, bool, error) {
 	}
 }
 
+func TestSAMLoadBatchIgnoresInvalidRowsWhenChoosingLast(t *testing.T) {
+	pool := testdb.New(t)
+	public := entities(1)[0]
+	public.SourceSystem = "sam"
+	tombstone := Entity{SourceSystem: "sam", ExternalRef: public.ExternalRef, Tombstone: true}
+	invalid := public
+	invalid.Facts.LegalName = " "
+	blank := public
+	blank.ExternalRef = " "
+	blankTombstone := blank
+	blankTombstone.Tombstone = true
+	for _, tc := range []struct {
+		name                 string
+		rows                 []Entity
+		seed                 Entity
+		inserted, suppressed int
+	}{
+		{"public then tombstone", []Entity{public, tombstone}, public, 0, 1},
+		{"tombstone then public", []Entity{tombstone, public}, tombstone, 1, 0},
+		{"tombstone then invalid", []Entity{tombstone, invalid}, public, 0, 1},
+		{"public then invalid", []Entity{public, invalid}, tombstone, 1, 0},
+		{"blank ref", []Entity{blank, blankTombstone}, Entity{}, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			if _, err := pool.Exec(ctx, "TRUNCATE registry_entities, registry_suppressions"); err != nil {
+				t.Fatal(err)
+			}
+			if tc.seed.ExternalRef != "" {
+				if _, err := Load(ctx, pool, loadMeta(), sliceNext([]Entity{tc.seed}), nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			stats, err := Load(ctx, pool, loadMeta(), sliceNext(tc.rows), nil)
+			if err != nil || stats.Read != len(tc.rows) || stats.Inserted != tc.inserted ||
+				stats.Skipped != len(tc.rows)-tc.inserted || stats.Updated != 0 || stats.Unchanged != 0 {
+				t.Fatalf("stats=%+v err=%v", stats, err)
+			}
+			var visible, suppressed int
+			if err := pool.QueryRow(ctx, "SELECT (SELECT count(*) FROM registry_entities), (SELECT count(*) FROM registry_suppressions)").
+				Scan(&visible, &suppressed); err != nil || visible != tc.inserted || suppressed != tc.suppressed {
+				t.Fatalf("visible=%d suppressed=%d err=%v", visible, suppressed, err)
+			}
+		})
+	}
+}
+
 func changeSignal(e Entity, meta LoadMeta) Signal {
 	return Signal{
 		SourceSystem: e.SourceSystem, ExternalRef: e.ExternalRef, Type: proxy.OfficerChange,
