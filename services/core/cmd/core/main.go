@@ -25,7 +25,9 @@ import (
 	"rowan.ai/rowan/services/core/internal/registry"
 )
 
-const shutdownGrace = 13 * time.Minute
+// Allow 30s to read the request, 10m for the handler, 30s for the last lookup
+// store, 2m to settle, and 40s for transaction cleanup and response persistence.
+const shutdownGrace = 13*time.Minute + 40*time.Second
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -79,8 +81,7 @@ func run(ctx context.Context) error {
 		Handler:           api.New(api.Deps{Pool: pool, Enrich: svc, ArtifactDir: artifactDir, Now: time.Now}),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
-		// Covers the 10m handler budget, 30s last lookup write, 2m settlement,
-		// transaction cleanup, response persistence, and HTTP read time.
+		// Keep the write deadline longer than the request drain budget.
 		WriteTimeout: 14 * time.Minute,
 		IdleTimeout:  120 * time.Second,
 	}

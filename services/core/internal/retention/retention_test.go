@@ -1,9 +1,13 @@
 package retention
 
 import (
+	"context"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"rowan.ai/rowan/services/core/internal/testdb"
@@ -28,6 +32,29 @@ func scalar[T any](t *testing.T, pool *pgxpool.Pool, sql string, args ...any) T 
 func workspace(t *testing.T, pool *pgxpool.Pool) string {
 	t.Helper()
 	return scalar[string](t, pool, "INSERT INTO workspaces(name,tier) VALUES ('retention','solo') RETURNING id::text")
+}
+
+func TestSessionsMapsLockTimeout(t *testing.T) {
+	pool := testdb.New(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(context.Background())
+	if _, err := tx.Exec(ctx, "LOCK TABLE export_audits IN ROW EXCLUSIVE MODE"); err != nil {
+		t.Fatal(err)
+	}
+
+	n, err := Sessions(ctx, pool, 48*time.Hour, true)
+	var pgErr *pgconn.PgError
+	if n != 0 || !errors.As(err, &pgErr) || pgErr.Code != "55P03" {
+		t.Fatalf("count=%d err=%v, want zero deletions and SQLSTATE 55P03", n, err)
+	}
+	if !strings.Contains(err.Error(), "session retention lock timed out after 5s; retry off-peak") {
+		t.Fatalf("missing session retention timeout guidance: %v", err)
+	}
 }
 
 func TestSessionsRetainLiveAgentAndReferencedKeysAcrossBatches(t *testing.T) {

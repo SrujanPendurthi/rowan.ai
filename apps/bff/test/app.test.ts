@@ -1,8 +1,9 @@
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
-import { createServer, IncomingMessage, request } from 'node:http';
+import { createServer, IncomingMessage, request, ServerResponse } from 'node:http';
 import { Socket } from 'node:net';
+import { setImmediate } from 'node:timers/promises';
 import test from 'node:test';
 import { mkdtemp, mkdir, writeFile, rm, readdir } from 'node:fs/promises';
 import { z } from 'zod';
@@ -25,13 +26,14 @@ test('readiness requires both the database and core and exposes only status', as
   const config = loadConfig(env);
   let calls = 0;
   let coreStatus = 200;
+  let now = 0;
   const fetchCore: typeof fetch = async (input, init) => {
     calls++;
     assert.equal(input, 'http://localhost:8080/healthz');
     assert.equal(init?.headers, undefined);
     return new Response('private details', { status: coreStatus });
   };
-  const client = await startApp(t, { pool, config, fetch: fetchCore });
+  const client = await startApp(t, { pool, config, now: () => new Date(now), fetch: fetchCore });
   assert.equal((await client.request('GET', '/healthz', { origin: null })).status, 200);
   assert.equal(calls, 0);
   for (const status of [200, 503, 200]) {
@@ -40,6 +42,11 @@ test('readiness requires both the database and core and exposes only status', as
     assert.equal(result.status, status);
     assert.equal(result.headers.get('cache-control'), 'no-store');
     assert.deepEqual(await result.json(), { ok: status === 200 });
+    const head = await client.request('HEAD', '/readyz', { origin: null });
+    assert.equal(head.status, status);
+    assert.equal(head.headers.get('cache-control'), 'no-store');
+    assert.equal(await head.text(), '');
+    now += 1000;
   }
   assert.equal(calls, 3);
 
@@ -51,12 +58,76 @@ test('readiness requires both the database and core and exposes only status', as
   assert.deepEqual(await result.json(), { ok: false });
 });
 
+test('concurrent readiness probes share one query and reuse the result for one second', async (t) => {
+  const pool = new pg.Pool();
+  t.after(() => pool.end());
+  const query = Promise.withResolvers<pg.QueryResult>();
+  const queryDatabase = t.mock.method(pool, 'query', () => query.promise);
+  const fetchCore = t.mock.fn(async () => new Response(null, { status: 200 }));
+  let now = 0;
+  const app = createApp({ pool, config: loadConfig(env), now: () => new Date(now), fetch: fetchCore });
+  const probe = () => {
+    const req = new IncomingMessage(new Socket());
+    req.method = 'GET';
+    req.url = '/readyz';
+    const res = new ServerResponse(req);
+    const response = Promise.withResolvers<number>();
+    t.mock.method(res, 'end', () => {
+      response.resolve(res.statusCode);
+      return res;
+    });
+    app(req, res);
+    return response.promise;
+  };
+
+  const responses = Array.from({ length: 20 }, probe);
+  await Promise.resolve();
+  assert.equal(queryDatabase.mock.callCount(), 1);
+  // Advance past the cache duration while the initial check is still pending.
+  now += 1500;
+  responses.push(probe());
+  query.resolve({ command: 'SELECT', rowCount: 1, oid: 0, fields: [], rows: [] });
+  for (const status of await Promise.all(responses)) assert.equal(status, 200);
+  now += 999;
+  assert.equal(await probe(), 200);
+  assert.equal(queryDatabase.mock.callCount(), 1);
+  assert.equal(fetchCore.mock.callCount(), 1);
+
+  now += 1;
+  assert.equal(await probe(), 200);
+  assert.equal(queryDatabase.mock.callCount(), 2);
+  assert.equal(fetchCore.mock.callCount(), 2);
+});
+
+test('a readiness query can reject after the probe times out', { timeout: 5000 }, async (t) => {
+  const pool = new pg.Pool();
+  t.after(() => pool.end());
+  const query = Promise.withResolvers<pg.QueryResult>();
+  t.mock.method(pool, 'query', () => query.promise);
+  const client = await startApp(t, {
+    pool,
+    config: loadConfig(env),
+    fetch: async () => new Response(null, { status: 200 }),
+  });
+
+  const result = await client.request('GET', '/readyz', { origin: null });
+  assert.equal(result.status, 503);
+  assert.deepEqual(await result.json(), { ok: false });
+  query.reject(new Error('late database failure'));
+  // Give the test runner a turn to report an unhandled rejection.
+  await setImmediate();
+});
+
 test('health, missing routes, and origin guard', async (t) => {
   const pool = await newTestDB(t);
   const client = await startApp(t, { pool, config: loadConfig(env) });
   const health = await client.request('GET', '/healthz');
   assert.equal(health.status, 200);
   assert.deepEqual(await health.json(), { ok: true });
+  const healthHead = await client.request('HEAD', '/healthz', { origin: null });
+  assert.equal(healthHead.status, 200);
+  assert.equal(healthHead.headers.get('cache-control'), 'no-store');
+  assert.equal(await healthHead.text(), '');
   const missing = await client.request('GET', '/nope');
   assert.equal(missing.status, 404);
   assert.equal(missing.headers.get('cache-control'), 'no-store');

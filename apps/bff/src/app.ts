@@ -17,6 +17,9 @@ type Route = {
   handler: (req: http.IncomingMessage, res: http.ServerResponse) => void | Promise<void>;
 };
 
+const readinessTimeoutMs = 2_000;
+const readinessTtlMs = 1_000;
+
 async function isReady(deps: Deps): Promise<boolean> {
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -25,16 +28,18 @@ async function isReady(deps: Deps): Promise<boolean> {
       timer = setTimeout(() => {
         controller.abort();
         resolve(false);
-      }, 2000);
+      }, readinessTimeoutMs);
     });
-    const query = { text: 'SELECT 1', query_timeout: 2000 };
-    const core = (deps.fetch ?? globalThis.fetch)(`${deps.config.coreUrl}/healthz`, {
-      signal: controller.signal, redirect: 'error',
-    }).then((response) => {
+    const query = { text: 'SELECT 1', query_timeout: readinessTimeoutMs };
+    const database = Promise.resolve().then(() => deps.pool.query(query));
+    const core = Promise.resolve().then(async () => {
+      const response = await (deps.fetch ?? globalThis.fetch)(`${deps.config.coreUrl}/healthz`, {
+        signal: controller.signal, redirect: 'error',
+      });
       void response.body?.cancel().catch(() => {});
       return response.ok;
     });
-    const checks = Promise.all([deps.pool.query(query), core]).then(([, ok]) => ok);
+    const checks = Promise.all([database, core]).then(([, ok]) => ok);
     return await Promise.race([checks, deadline]);
   } catch {
     return false;
@@ -45,6 +50,20 @@ async function isReady(deps: Deps): Promise<boolean> {
 }
 
 export function createApp(deps: Deps): http.RequestListener {
+  const now = deps.now ?? (() => new Date());
+  let readiness: Promise<boolean> | undefined;
+  let readinessExpiresAt = 0;
+  function readinessResult(): Promise<boolean> {
+    if (readiness && now().getTime() < readinessExpiresAt) return readiness;
+    // Start the cache lifetime when the shared check settles.
+    readinessExpiresAt = Infinity;
+    readiness = isReady(deps).then((ok) => {
+      readinessExpiresAt = now().getTime() + readinessTtlMs;
+      return ok;
+    });
+    return readiness;
+  }
+
   const routes: Route[] = [
     ...authRoutes(deps),
     ...accountRoutes(deps),
@@ -66,7 +85,7 @@ export function createApp(deps: Deps): http.RequestListener {
           return;
         }
         if (path === '/readyz') {
-          const ok = await isReady(deps);
+          const ok = await readinessResult();
           sendJSON(res, ok ? 200 : 503, { ok });
           return;
         }

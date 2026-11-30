@@ -198,3 +198,11 @@ Run `make db-up` then `make test` from the repository root to check Go with `-ra
 Copy `.env.example` to `.env`, set the required values, and restrict the file to your user. From the repository root, run `docker compose -f compose.prod.yml up -d --build --wait`. Point an HTTPS reverse proxy at the BFF on `127.0.0.1:8081`. Compose keeps the database, export artifacts, and registry snapshots in named volumes.
 
 The core and BFF expose `/healthz` for liveness and `/readyz` for readiness. Run administrative commands through the core image, for example `docker compose -f compose.prod.yml exec core rowanctl --help`.
+
+To load a registry file from the host, run `rowanctl load` in a one-off core container with a read-only bind mount. Replace the host path with the absolute path to your file and ensure the container user (UID `10001`) can read it.
+
+```sh
+docker compose -f compose.prod.yml run --rm \
+  --volume "/absolute/path/to/CONSTRUCTIONLICENSE_1.csv:/tmp/CONSTRUCTIONLICENSE_1.csv:ro" \
+  core rowanctl load dbpr /tmp/CONSTRUCTIONLICENSE_1.csv
+```
