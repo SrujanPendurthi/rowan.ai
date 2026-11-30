@@ -13,11 +13,11 @@ Items marked **(proposed)** are the author's calls and have not been confirmed b
 | 1 | Go core: ledger, resolver, evaluator, enrichment, export, agent API | `2026-11-20-rowan-core-v1.md` | Merged |
 | 4 | Connectors: SAM.gov, Florida Sunbiz, Florida DBPR | `2026-11-20-rowan-connectors-v1.md` | Merged |
 | 2 | BFF: accounts, sessions, API keys, proxy | `2026-11-21-rowan-bff-v1.md` | Merged |
-| 3 | Web app | `2026-11-21-rowan-web-v1.md` | On `feat/web-v1`, in final review |
-| 6 | Registry discovery and enrichment overlap guard | None | Not started |
-| 7 | Deployment and account recovery | None | Not started |
+| 3 | Web app | `2026-11-21-rowan-web-v1.md` | Built and tested on `feat/web-v1`; needs a browser click-through and merge approval |
+| 6 | Registry discovery and enrichment overlap guard | `2026-11-30-rowan-discovery-v1.md` | Built and tested on `feat/discovery-v1`; full-size load not tried |
+| 7 | Deployment and account recovery | `2026-11-30-rowan-ops-v1.md` (account-free part) | Built on `feat/ops-v1`; images, backup scripts and CI not run; hosting and email wait on decisions |
 | Pilot | Real Florida data with real users | None | Not started |
-| 5 | Stripe billing | None | Not started |
+| 5 | Stripe billing | `2026-11-30-rowan-billing-v1.md` | Planned |
 | 4b | More post-sale signals and commercial data | None | Not started |
 | 8 | Teams | None | Not started |
 | 9 | More states | None | Not started |
