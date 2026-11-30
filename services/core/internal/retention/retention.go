@@ -1,4 +1,4 @@
-// Package retention implements explicit, operator-run data cleanup.
+// Package retention implements operator-run data cleanup and reporting.
 package retention
 
 import (
@@ -20,6 +20,7 @@ func Sessions(ctx context.Context, pool *pgxpool.Pool, olderThan time.Duration, 
 	if olderThan <= 0 {
 		return 0, errors.New("session retention requires a positive age")
 	}
+	// PostgreSQL LEAST ignores NULL revoked_at, so unrevoked sessions use expires_at.
 	return aged(ctx, pool, apply, time.Now().Add(-olderThan), deletion{
 		table: "api_keys", keys: "id", order: "LEAST(t.expires_at, t.revoked_at), t.id",
 		match: "t.id = target.id",
@@ -41,7 +42,7 @@ func IdempotencyRecords(ctx context.Context, pool *pgxpool.Pool, olderThan time.
 	return aged(ctx, pool, apply, time.Now().Add(-olderThan), deletion{
 		table: "idempotency_records", keys: "workspace_id, key", order: "t.created_at, t.workspace_id, t.key",
 		match: "t.workspace_id = target.workspace_id AND t.key = target.key",
-		where: `t.state = 'done' AND t.created_at < $1 AND t.response_revoked_at IS NULL
+		where: `t.state = 'done' AND t.created_at < $1
 			AND NOT EXISTS (SELECT 1 FROM enrichment_runs r WHERE (r.workspace_id, r.idempotency_key) = (t.workspace_id, t.key))
 			AND NOT EXISTS (SELECT 1 FROM credit_reservations r WHERE (r.workspace_id, r.idempotency_key) = (t.workspace_id, t.key))`,
 	})
@@ -62,8 +63,8 @@ func (d deletion) query(apply bool) string {
 		return "SELECT count(*)" + from
 	}
 	return "WITH target AS MATERIALIZED (SELECT " + d.keys + from + " ORDER BY " + d.order +
-		fmt.Sprintf(" LIMIT %d FOR UPDATE OF t) ", batchSize) +
-		", deleted AS (DELETE FROM " + d.table + " t USING target WHERE " + d.match + " RETURNING 1) " +
+		fmt.Sprintf(" LIMIT %d FOR UPDATE OF t), ", batchSize) +
+		"deleted AS (DELETE FROM " + d.table + " t USING target WHERE " + d.match + " RETURNING 1) " +
 		"SELECT count(*) FROM deleted"
 }
 

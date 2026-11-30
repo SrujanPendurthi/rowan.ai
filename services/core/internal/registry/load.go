@@ -83,9 +83,6 @@ type change struct {
 
 func loadBatch(ctx context.Context, pool *pgxpool.Pool, meta LoadMeta, entities []Entity, diff Diff) (stats LoadStats, err error) {
 	err = db.InTx(ctx, pool, func(tx pgx.Tx) error {
-		if err := db.LockRegistryLoad(ctx, tx); err != nil {
-			return fmt.Errorf("lock registry load: %w", err)
-		}
 		if slices.ContainsFunc(entities, func(e Entity) bool { return e.SourceSystem == "sam" }) {
 			// Serialize SAM loads so public rows and tombstones cannot cross.
 			if _, err := tx.Exec(ctx, "LOCK TABLE registry_suppressions IN SHARE ROW EXCLUSIVE MODE"); err != nil {

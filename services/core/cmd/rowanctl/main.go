@@ -28,7 +28,7 @@ const usage = `usage:
   rowanctl fetch sam --month MM/YYYY   (needs SAM_API_KEY)
   rowanctl retention sessions --older-than DURATION [--dry-run | --apply]
   rowanctl retention idempotency --older-than DURATION [--dry-run | --apply]
-  rowanctl retention restricted-sam [--dry-run | --apply]`
+  rowanctl retention restricted-sam [--dry-run]`
 
 func main() {
 	ctx := context.Background()

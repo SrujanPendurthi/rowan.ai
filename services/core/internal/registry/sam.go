@@ -121,7 +121,7 @@ func LoadSAM(ctx context.Context, pool *pgxpool.Pool, path, snapshotRef string, 
 			}
 			if fields[samNoPublicDisplayColumn-1] == "NPDY" {
 				// Tombstone removes a row stored while the entity was public.
-				// Retention handles historical workspace and export copies separately.
+				// ponytail: workspace copies are not purged. See rowanctl retention restricted-sam.
 				_, uei := NormID("uei", fields[samUEIColumn-1])
 				return Entity{SourceSystem: "sam", ExternalRef: uei, Tombstone: true}, true, nil
 			}

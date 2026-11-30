@@ -96,7 +96,7 @@ func Split(ctx context.Context, tx pgx.Tx, canonicalID string, sourceRecordIDs [
 		}
 	}
 	for _, id := range []string{canonicalID, newID} {
-		if err := RefreshDisplayName(ctx, tx, id, now); err != nil {
+		if err := refreshDisplayName(ctx, tx, id, now); err != nil {
 			return "", err
 		}
 		// Moved records may carry pending review candidates; each side's flag follows its own records.
@@ -136,8 +136,8 @@ func activeRecordIDs(ctx context.Context, tx pgx.Tx, canonicalID string) ([]stri
 	return ids, nil
 }
 
-// RefreshDisplayName prefers the best legal_name citation, then an active public record.
-func RefreshDisplayName(ctx context.Context, tx pgx.Tx, canonicalID string, now time.Time) error {
+// refreshDisplayName prefers the best legal_name citation, then the first record's legal name, then its external ref.
+func refreshDisplayName(ctx context.Context, tx pgx.Tx, canonicalID string, now time.Time) error {
 	rows, err := tx.Query(ctx, `SELECT field_value,data_quality_status,retrieved_at FROM field_citations
 		WHERE canonical_company_id=$1 AND field_name='legal_name' ORDER BY id`, canonicalID)
 	if err != nil {
@@ -165,28 +165,17 @@ func RefreshDisplayName(ctx context.Context, tx pgx.Tx, canonicalID string, now 
 	} else {
 		var raw []byte
 		var ref string
-		var restricted bool
-		err := tx.QueryRow(ctx, `SELECT COALESCE(s.payload->'facts', '{}'), s.external_ref,
-			s.payload @> '{"restricted_sam":true}' FROM entity_merge_links l
+		err := tx.QueryRow(ctx, `SELECT s.payload->'facts',s.external_ref FROM entity_merge_links l
 			JOIN source_records s ON s.id=l.source_record_id
-			WHERE l.canonical_company_id=$1 AND l.status='active' ORDER BY (s.payload @> '{"restricted_sam":true}'), l.created_at,s.id LIMIT 1`, canonicalID).Scan(&raw, &ref, &restricted)
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			WHERE l.canonical_company_id=$1 AND l.status='active' ORDER BY l.created_at,s.id LIMIT 1`, canonicalID).Scan(&raw, &ref)
+		if err != nil {
 			return fmt.Errorf("load display name record: %w", err)
 		}
 		var facts RecordFacts
-		if len(raw) > 0 {
-			if err := json.Unmarshal(raw, &facts); err != nil {
-				return fmt.Errorf("decode display name facts: %w", err)
-			}
+		if err := json.Unmarshal(raw, &facts); err != nil {
+			return fmt.Errorf("decode display name facts: %w", err)
 		}
-		switch {
-		case restricted:
-			name = "Restricted SAM record"
-		case facts.LegalName != "":
-			name = facts.LegalName
-		case facts.DBA != "":
-			name = facts.DBA
-		default:
+		if name = facts.LegalName; name == "" {
 			name = ref
 		}
 	}

@@ -47,9 +47,9 @@ func TestSessionsRetainLiveAgentAndReferencedKeysAcrossBatches(t *testing.T) {
 			VALUES ($1,$2,convert_to($3,'UTF8'),$3,0,$4,now()+$5::text::interval,now()+NULLIF($6,'')::interval)
 			RETURNING id::text`, ws, user, label, kind, expiry, revoked)
 	}
-	key("revoked", "session", "10 days", "-3 days", ws, user)
-	key("recently revoked", "session", "10 days", "-1 hour", ws, user)
-	key("live", "session", "10 days", "", other, otherUser)
+	revoked := key("revoked", "session", "10 days", "-3 days", ws, user)
+	recentlyRevoked := key("recently revoked", "session", "10 days", "-1 hour", ws, user)
+	live := key("live", "session", "10 days", "", other, otherUser)
 	key("agent", "agent", "-3 days", "-3 days", ws, user)
 	ledgerKey := key("ledger", "session", "-3 days", "", ws, user)
 	exportKey := key("export", "session", "-3 days", "", ws, user)
@@ -77,6 +77,14 @@ func TestSessionsRetainLiveAgentAndReferencedKeysAcrossBatches(t *testing.T) {
 		left := scalar[int64](t, pool, "SELECT count(*) FROM api_keys")
 		if err != nil || n != step.count || left != step.left {
 			t.Fatalf("apply=%v: count=%d left=%d err=%v", step.apply, n, left, err)
+		}
+	}
+	for _, key := range []struct {
+		label, id string
+		want      bool
+	}{{"revoked", revoked, false}, {"recently revoked", recentlyRevoked, true}, {"live", live, true}} {
+		if exists := scalar[bool](t, pool, "SELECT EXISTS (SELECT 1 FROM api_keys WHERE id=$1)", key.id); exists != key.want {
+			t.Errorf("%s session exists=%v, want %v", key.label, exists, key.want)
 		}
 	}
 }

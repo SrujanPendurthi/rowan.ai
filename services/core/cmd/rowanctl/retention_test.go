@@ -16,12 +16,22 @@ func TestRetentionRejectsAmbiguousOrMissingOptions(t *testing.T) {
 		{"retention", "sessions", "--older-than", "0s", "--apply"},
 		{"retention", "idempotency", "--older-than", "23h", "--apply"},
 		{"retention", "restricted-sam", "--older-than", "48h"},
-		{"retention", "restricted-sam", "--apply", "--dry-run"},
+		{"retention", "restricted-sam", "--apply"},
 		{"retention", "sessions", "--older-than", "24h", "unexpected"},
 	} {
 		if err := run(t.Context(), nil, args, io.Discard, time.Now); err == nil {
 			t.Errorf("%q: expected validation error", args)
 		}
+	}
+}
+
+func TestRestrictedSAMCLIReportsCountsAndPolicyNote(t *testing.T) {
+	pool := testdb.New(t)
+	var out bytes.Buffer
+	args := []string{"retention", "restricted-sam"}
+	want := `{"result":{"source_records":0,"citations":0,"signals":0,"cache_entries":0,"export_audits":0},"note":"Export audits are potentially affected based on workspace. Removal awaits a policy decision."}` + "\n"
+	if err := run(t.Context(), pool, args, &out, time.Now); err != nil || out.String() != want {
+		t.Fatalf("%q: out=%q err=%v", args, out.String(), err)
 	}
 }
 

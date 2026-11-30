@@ -62,6 +62,15 @@ func TestSAMNPDYRemovesExistingRow(t *testing.T) {
 	if err != nil || len(recs) != 0 {
 		t.Fatalf("recs=%v err=%v", recs, err)
 	}
+	stats, err = LoadSAM(ctx, pool, samTempFile(t, samFixture(t)), "s3", samLoadTime)
+	if err != nil || stats.Inserted != 1 {
+		t.Fatalf("public reload: stats=%+v err=%v", stats, err)
+	}
+	var remaining []string
+	if err := pool.QueryRow(ctx, `SELECT array_agg(external_ref ORDER BY external_ref) FROM registry_suppressions
+		WHERE source_system='sam'`).Scan(&remaining); err != nil || len(remaining) != 1 || remaining[0] != "HIDDEN123456" {
+		t.Fatalf("public reload left markers %v, err=%v", remaining, err)
+	}
 }
 
 func TestLoadDuplicateKeepsLastNoDiffAgainstSameBatch(t *testing.T) {

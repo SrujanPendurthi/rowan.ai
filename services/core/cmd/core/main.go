@@ -13,7 +13,6 @@ import (
 
 	"golang.org/x/time/rate"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"rowan.ai/rowan/services/core/internal/api"
@@ -43,15 +42,6 @@ func run(ctx context.Context) error {
 	}
 	defer pool.Close()
 	if err := db.Migrate(ctx, pool); err != nil {
-		return err
-	}
-	// Hold a dedicated session so restricted-SAM retention cannot race exports.
-	maintenance, err := pgx.ConnectConfig(ctx, pool.Config().ConnConfig)
-	if err != nil {
-		return err
-	}
-	defer maintenance.Close(context.Background())
-	if err := db.LockSAMMaintenance(ctx, maintenance, false); err != nil {
 		return err
 	}
 	var provider enrich.Provider
