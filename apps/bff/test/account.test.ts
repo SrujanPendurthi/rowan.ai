@@ -151,7 +151,7 @@ test('reset links are private, expire, supersede earlier links and revoke sessio
   assert.equal(capability.status, 200);
   assert.deepEqual(await capability.json(), { available: true });
   await signup(client);
-  const agent = await client.request('POST', '/api/keys', { body: { label: 'Agent' } });
+  const agent = await client.request('POST', '/api/keys', { body: { label: 'Agent', monthly_spend_cap: 100 } });
   assert.equal(agent.status, 201);
   const agentToken = z.object({ token: z.string().startsWith('rk_live_') }).parse(await agent.json()).token;
   const login = () => post(client, 'login', { email, password });

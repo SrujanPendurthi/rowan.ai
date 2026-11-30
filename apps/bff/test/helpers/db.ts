@@ -10,7 +10,9 @@ export async function newTestDB(t: TestContext): Promise<pg.Pool> {
   const name = `rowan_bfftest_${randomBytes(8).toString('hex')}`;
   let created = false;
   let pool: pg.Pool | undefined;
+  let ending = false;
   t.after(async () => {
+    ending = true;
     try {
       await pool?.end();
       // Only a generated hex suffix enters these quoted identifiers; SQL parameters cannot name databases.
@@ -24,6 +26,12 @@ export async function newTestDB(t: TestContext): Promise<pg.Pool> {
   const url = new URL(env.ROWAN_TEST_DATABASE_URL);
   url.pathname = `/${name}`;
   pool = new pg.Pool({ connectionString: url.toString() });
+  // pool.end() can resolve before sockets close, so DROP DATABASE ... WITH (FORCE) may terminate a closing
+  // client. Ignore errors only once teardown has begun. A throw inside a listener stops the emit, so an error
+  // reaches at most one of these handlers.
+  const failUnlessEnding = (error: Error) => { if (!ending) throw error; };
+  pool.on('error', failUnlessEnding);
+  pool.on('connect', (client) => client.on('error', failUnlessEnding));
   const directory = new URL('../../../../migrations/', import.meta.url);
   const files = (await readdir(directory)).filter((file) => file.endsWith('.sql')).sort();
   const client = await pool.connect();
