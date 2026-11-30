@@ -33,6 +33,13 @@ test('static files, SPA fallback, traversal containment, and API exclusion', asy
   assert.equal(asset.headers.get('content-type'), 'text/javascript');
   assert.equal(asset.headers.get('cache-control'), 'public, max-age=31536000, immutable');
   assertSecurityHeaders(asset);
+  for (const path of ['/forgot', '/reset', '/verify']) {
+    const response = await client.request('GET', path);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.equal(response.headers.get('referrer-policy'), 'no-referrer');
+    await response.text();
+  }
   for (const resource of ['/', '/assets/app-abc.js', '/buy-boxes/123']) {
     const head = await client.request('HEAD', resource);
     assert.equal(head.status, 200);

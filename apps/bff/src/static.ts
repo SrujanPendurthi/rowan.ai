@@ -20,6 +20,11 @@ export async function serveStatic(req: IncomingMessage, res: ServerResponse, dis
   const root = await realpath(dist);
   let decoded: string;
   try { decoded = decodeURIComponent(pathname); } catch { res.writeHead(404); res.end(); return true; }
+  const accountPage = /^\/(forgot|reset|verify)\/*$/i.test(decoded);
+  if (accountPage) {
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Cache-Control', 'no-store');
+  }
   const inside = (file: string) => file.startsWith(root + path.sep);
   let file = path.resolve(root, '.' + decoded);
   if (file === root) file = path.join(root, 'index.html');
@@ -34,7 +39,7 @@ export async function serveStatic(req: IncomingMessage, res: ServerResponse, dis
     if (!inside(file)) { res.writeHead(404); res.end(); return true; }
     const body = await readFile(file);
     res.writeHead(200, {'Content-Length':body.length, 'Content-Type':types[path.extname(file)] ?? 'application/octet-stream',
-      'Cache-Control':pathname.startsWith('/assets/') && file !== path.join(root,'index.html')
+      'Cache-Control':accountPage ? 'no-store' : pathname.startsWith('/assets/') && file !== path.join(root,'index.html')
         ? 'public, max-age=31536000, immutable' : 'no-cache'});
     res.end(req.method === 'HEAD' ? undefined : body);
   } catch { res.writeHead(404); res.end(); }

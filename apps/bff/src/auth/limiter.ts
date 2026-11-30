@@ -39,3 +39,38 @@ export class LoginLimiter {
     this.failures.delete(email);
   }
 }
+
+const accountWindowMs = 15 * 60 * 1000;
+
+export class AccountLimiter {
+  private readonly entries = new Map<string, { count: number; expiresAt: number }>();
+  private readonly limit: number;
+  private readonly maxEntries: number;
+
+  constructor(limit: number, maxEntries = 10_000) {
+    this.limit = limit;
+    this.maxEntries = maxEntries;
+  }
+
+  take(key: string, now: Date): number {
+    const time = now.getTime();
+    const current = this.entries.get(key);
+    if (current && current.expiresAt > time) {
+      if (current.count >= this.limit) return Math.ceil((current.expiresAt - time) / 1000);
+      current.count++;
+      return 0;
+    }
+    this.entries.delete(key);
+    if (this.entries.size >= this.maxEntries) {
+      // Keep active limits when at capacity. Entries are in window creation order.
+      const first = this.entries.entries().next().value;
+      if (first) {
+        const [oldest, entry] = first;
+        if (entry.expiresAt > time) return Math.ceil((entry.expiresAt - time) / 1000);
+        this.entries.delete(oldest);
+      }
+    }
+    this.entries.set(key, { count: 1, expiresAt: time + accountWindowMs });
+    return 0;
+  }
+}

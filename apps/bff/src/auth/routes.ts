@@ -3,15 +3,13 @@ import pg from 'pg';
 import { z } from 'zod';
 import type { Deps } from '../app.ts';
 import { getCookie, parseJSON, readBody, sendError, sendJSON } from '../http.ts';
+import { email, password } from './credentials.ts';
 import { LoginLimiter } from './limiter.ts';
 import { DUMMY_HASH, hashPassword, verifyPassword } from './password.ts';
 import { createSession, requireSession } from './sessions.ts';
 import { hashToken } from './tokens.ts';
 
-const credentials = z.object({
-  email: z.string().trim().toLowerCase().pipe(z.email().max(254)),
-  password: z.string().min(12).max(256),
-});
+const credentials = z.object({ email, password });
 const signupBody = credentials.extend({ workspace_name: z.string().trim().min(1).max(100) });
 type Workspace = { id: string; name: string; tier: string };
 type User = { id: string; email: string };
@@ -42,6 +40,7 @@ export function authRoutes(deps: Deps) {
             [workspace.id, body.email, passwordHash, timestamp],
           )).rows[0]!;
           const session = await createSession(db, user.id, workspace.id, timestamp);
+          if (!session) throw new Error('signup session was not created');
           await db.query('COMMIT');
           sendJSON(res, 201, { user, workspace }, { 'Set-Cookie': cookie(session.token, deps.config.cookieSecure) });
         } catch (error: unknown) {
@@ -69,12 +68,14 @@ export function authRoutes(deps: Deps) {
            FROM users u JOIN workspaces w ON w.id = u.workspace_id WHERE lower(u.email) = $1`, [body.email],
         )).rows[0];
         const valid = await verifyPassword(body.password, user?.password_hash ?? DUMMY_HASH);
-        if (!valid || !user) {
+        const session = valid && user
+          ? await createSession(deps.pool, user.id, user.workspace_id, now(), user.password_hash)
+          : null;
+        if (!session || !user) {
           sendError(res, 401, 'invalid_credentials', 'invalid email or password');
           return;
         }
         limiter.reset(body.email);
-        const session = await createSession(deps.pool, user.id, user.workspace_id, now());
         sendJSON(res, 200, {
           user: { id: user.id, email: user.email },
           workspace: { id: user.workspace_id, name: user.name, tier: user.tier },

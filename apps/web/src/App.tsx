@@ -10,11 +10,15 @@ import { BuyBoxDetailPage } from './buybox/BuyBoxDetailPage.tsx';
 import { Navigate, Route, Routes } from 'react-router';
 import { AuthProvider, RequireAuth } from './auth/AuthContext.tsx';
 import { LoginPage } from './auth/LoginPage.tsx';
+import { ForgotPage, ResetPage, VerifyPage } from './auth/AccountPages.tsx';
 import { SignupPage } from './auth/SignupPage.tsx';
 import { Layout } from './ui/Layout.tsx';
 export function App() {
   return <AuthProvider><Routes>
     <Route path="/login" element={<LoginPage/>}/><Route path="/signup" element={<SignupPage/>}/>
+    <Route path="/forgot" element={<ForgotPage/>}/>
+    <Route path="/reset" element={<ResetPage/>}/>
+    <Route path="/verify" element={<VerifyPage/>}/>
     <Route element={<RequireAuth><Layout/></RequireAuth>}>
       <Route index element={<Navigate to="/buy-boxes" replace/>}/>
       <Route path="/buy-boxes" element={<BuyBoxListPage/>}/><Route path="/buy-boxes/new" element={<BuyBoxFormPage/>}/><Route path="/buy-boxes/:id" element={<BuyBoxDetailPage/>}/>

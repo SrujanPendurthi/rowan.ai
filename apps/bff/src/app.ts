@@ -1,6 +1,7 @@
 import { serveStatic } from './static.ts';
 import type http from 'node:http';
 import { authRoutes } from './auth/routes.ts';
+import { accountRoutes } from './auth/reset.ts';
 import { keysRoutes } from './keys/routes.ts';
 import { proxyRoutes } from './proxy.ts';
 import type pg from 'pg';
@@ -12,6 +13,7 @@ export type Deps = { pool: pg.Pool; config: Config; now?: () => Date; fetch?: ty
 type Route = {
   method: string;
   pattern: RegExp;
+  noReferrer?: boolean;
   handler: (req: http.IncomingMessage, res: http.ServerResponse) => void | Promise<void>;
 };
 
@@ -45,6 +47,7 @@ async function isReady(deps: Deps): Promise<boolean> {
 export function createApp(deps: Deps): http.RequestListener {
   const routes: Route[] = [
     ...authRoutes(deps),
+    ...accountRoutes(deps),
     ...keysRoutes(deps),
     ...proxyRoutes(deps),
   ];
@@ -68,12 +71,13 @@ export function createApp(deps: Deps): http.RequestListener {
           return;
         }
       }
+      const route = routes.find((entry) => (entry.method === '*' || entry.method === req.method) && entry.pattern.test(path));
+      if (route?.noReferrer) res.setHeader('Referrer-Policy', 'no-referrer');
       if ((path === '/api' || path.startsWith('/api/')) && req.method !== 'GET' && req.method !== 'HEAD'
           && !checkOrigin(req, deps.config.webOrigin)) {
         sendError(res, 403, 'origin_forbidden', 'origin forbidden');
         return;
       }
-      const route = routes.find((entry) => (entry.method === '*' || entry.method === req.method) && entry.pattern.test(path));
       if (route) await route.handler(req, res);
       else if (deps.config.webDist && await serveStatic(req, res, deps.config.webDist)) return;
       else sendError(res, 404, 'not_found', 'not found');

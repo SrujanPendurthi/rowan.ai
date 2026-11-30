@@ -19,7 +19,7 @@ export function AuthProvider({children}:{children:ReactNode}) {
     setUnauthorizedHandler(()=>{
       invalidateRefresh();
       setExpired(true);setMe(null);
-      if(location.pathname!=='/login' && location.pathname!=='/signup') {
+      if (!/^\/(login|signup|forgot|reset|verify)\/*$/i.test(location.pathname)) {
         navigate('/login?next='+encodeURIComponent(location.pathname+location.search)+'&expired=1',{replace:true});
       }
     });

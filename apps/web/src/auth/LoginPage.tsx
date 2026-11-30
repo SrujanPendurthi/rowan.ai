@@ -1,13 +1,19 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router';
-import { login } from '../api/bff.ts';
+import { login, mailAvailable } from '../api/bff.ts';
 import { useAuth } from './AuthContext.tsx';
 import { ErrorPanel } from '../ui/ErrorPanel.tsx';
 export function LoginPage() {
   const [email,setEmail]=useState('');const [password,setPassword]=useState('');
   const [error,setError]=useState<unknown>();const [busy,setBusy]=useState(false);
   const [refreshSuperseded, setRefreshSuperseded] = useState(false);
+  const [mailEnabled, setMailEnabled] = useState(false);
   const {refresh}=useAuth();const navigate=useNavigate();const [params]=useSearchParams();
+  useEffect(() => {
+    const controller = new AbortController();
+    void mailAvailable(controller.signal).then(setMailEnabled).catch(() => {});
+    return () => controller.abort();
+  }, []);
   return <main><h1>Log in</h1>{params.has('expired') && <p role="status">Your session expired</p>}
     <form onSubmit={async e=>{
       e.preventDefault();
@@ -39,5 +45,7 @@ export function LoginPage() {
       <ErrorPanel error={error}/>
       {refreshSuperseded && <p role="alert">Your session expired. Try logging in again.</p>}
       <button disabled={busy}>Log in</button>
-    </form><Link to="/signup">Sign up</Link></main>;
+    </form><Link to="/signup">Sign up</Link>
+    {mailEnabled && <p><Link to="/forgot">Forgot password?</Link>{' · '}<Link to="/verify">Verify email</Link></p>}
+  </main>;
 }

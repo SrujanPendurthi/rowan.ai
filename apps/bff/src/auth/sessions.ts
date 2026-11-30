@@ -13,13 +13,19 @@ export type Session = {
 
 export async function createSession(
   db: pg.Pool | pg.PoolClient, userId: string, workspaceId: string, now: Date,
-): Promise<{ token: string; expiresAt: Date }> {
+  expectedPasswordHash?: string,
+): Promise<{ token: string; expiresAt: Date } | null> {
   const token = newToken('rk_sess_');
   const expiresAt = new Date(now.getTime() + 14 * 24 * 60 * 60 * 1000);
-  await db.query(`INSERT INTO api_keys
+  // Serialize session insertion with a reset and recheck the hash used for login.
+  const inserted = await db.query(`INSERT INTO api_keys
     (workspace_id, user_id, key_hash, kind, label, monthly_spend_cap, rate_per_minute, expires_at, created_at)
-    VALUES ($1, $2, $3, 'session', 'session', 9223372036854775807, 300, $4, $5)`,
-  [workspaceId, userId, hashToken(token), expiresAt, now]);
+    SELECT $1::uuid, id, $3::bytea, 'session', 'session', 9223372036854775807, 300,
+      $4::timestamptz, $5::timestamptz
+    FROM users WHERE id = $2 AND ($6::text IS NULL OR password_hash = $6)
+    FOR NO KEY UPDATE`,
+  [workspaceId, userId, hashToken(token), expiresAt, now, expectedPasswordHash ?? null]);
+  if (inserted.rowCount === 0) return null;
   await db.query(`UPDATE api_keys SET revoked_at = $2
     WHERE id IN (
       SELECT id FROM api_keys

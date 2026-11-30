@@ -21,7 +21,7 @@ export function shouldKeepIdempotencyKey(error: unknown): boolean {
   return isIdempotencyOutcomeUnknown(error) ||
     (error instanceof ApiError && (error.status === 401 || error.status === 429));
 }
-type Options = {method?:string; body?:unknown; idempotencyKey?:string; signal?:AbortSignal};
+type Options = {method?:string; body?:unknown; idempotencyKey?:string; signal?:AbortSignal; referrerPolicy?:ReferrerPolicy};
 let unauthorized = () => {};
 let authEpoch = 0;
 export function setUnauthorizedHandler(fn:()=>void):void { unauthorized=fn; }
@@ -41,6 +41,7 @@ export async function apiRaw(path: string, opts: Options = {}): Promise<Response
   let response: Response;
   try {
     response = await fetch('/api'+path,{method:opts.method ?? 'GET', credentials:'same-origin',headers,signal:opts.signal,
+      referrerPolicy:opts.referrerPolicy,
       ...(opts.body !== undefined ? {body:JSON.stringify(opts.body)} : {})});
   } catch {
     opts.signal?.throwIfAborted();
