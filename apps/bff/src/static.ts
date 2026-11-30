@@ -11,7 +11,7 @@ const types: Record<string, string> = {
 export async function serveStatic(req: IncomingMessage, res: ServerResponse, dist: string): Promise<boolean> {
   const pathname = new URL(req.url ?? '/', 'http://localhost').pathname;
   if (!['GET','HEAD'].includes(req.method ?? '') || pathname === '/api' || pathname.startsWith('/api/')
-      || pathname === '/healthz') return false;
+      || pathname === '/healthz' || pathname === '/readyz') return false;
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'same-origin');

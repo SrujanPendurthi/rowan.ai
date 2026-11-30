@@ -7,6 +7,7 @@ import test from 'node:test';
 import { mkdtemp, mkdir, writeFile, rm, readdir } from 'node:fs/promises';
 import { z } from 'zod';
 import { once } from 'node:events';
+import pg from 'pg';
 import { createApp } from '../src/app.ts';
 import { loadConfig } from '../src/config.ts';
 import { BadRequestError, getCookie, parseJSON, PayloadTooLargeError, readBody } from '../src/http.ts';
@@ -18,6 +19,37 @@ const env = {
   ROWAN_CORE_URL: 'http://localhost:8080/',
   ROWAN_WEB_ORIGIN: 'http://localhost:3000/',
 };
+
+test('readiness requires both the database and core and exposes only status', async (t) => {
+  const pool = await newTestDB(t);
+  const config = loadConfig(env);
+  let calls = 0;
+  let coreStatus = 200;
+  const fetchCore: typeof fetch = async (input, init) => {
+    calls++;
+    assert.equal(input, 'http://localhost:8080/healthz');
+    assert.equal(init?.headers, undefined);
+    return new Response('private details', { status: coreStatus });
+  };
+  const client = await startApp(t, { pool, config, fetch: fetchCore });
+  assert.equal((await client.request('GET', '/healthz', { origin: null })).status, 200);
+  assert.equal(calls, 0);
+  for (const status of [200, 503, 200]) {
+    coreStatus = status;
+    const result = await client.request('GET', '/readyz', { origin: null });
+    assert.equal(result.status, status);
+    assert.equal(result.headers.get('cache-control'), 'no-store');
+    assert.deepEqual(await result.json(), { ok: status === 200 });
+  }
+  assert.equal(calls, 3);
+
+  const closedPool = new pg.Pool();
+  await closedPool.end();
+  const broken = await startApp(t, { pool: closedPool, config, fetch: fetchCore });
+  const result = await broken.request('GET', '/readyz', { origin: null });
+  assert.equal(result.status, 503);
+  assert.deepEqual(await result.json(), { ok: false });
+});
 
 test('health, missing routes, and origin guard', async (t) => {
   const pool = await newTestDB(t);

@@ -4,7 +4,9 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -23,6 +25,8 @@ import (
 	"rowan.ai/rowan/services/core/internal/registry"
 )
 
+const shutdownGrace = 13 * time.Minute
+
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -34,13 +38,18 @@ func main() {
 func run(ctx context.Context) error {
 	dsn := os.Getenv("DATABASE_URL")
 	if dsn == "" {
-		log.Fatal("DATABASE_URL is required")
+		return errors.New("DATABASE_URL is required")
 	}
 	pool, err := db.Open(ctx, dsn)
 	if err != nil {
 		return err
 	}
-	defer pool.Close()
+	closePool := true
+	defer func() {
+		if closePool {
+			pool.Close()
+		}
+	}()
 	if err := db.Migrate(ctx, pool); err != nil {
 		return err
 	}
@@ -75,20 +84,35 @@ func run(ctx context.Context) error {
 		WriteTimeout: 14 * time.Minute,
 		IdleTimeout:  120 * time.Second,
 	}
-	go sweep(ctx, pool)
-	go proxyLoop(ctx, pool)
+	listener, err := net.Listen("tcp", srv.Addr)
+	if err != nil {
+		return fmt.Errorf("listen: %w", err)
+	}
+	workerCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go sweep(workerCtx, pool)
+	go proxyLoop(workerCtx, pool)
+	log.Printf("core listening on %s", listener.Addr())
+	err = serve(ctx, srv, listener)
+	// A timed-out handler may still hold a connection. Let main exit without
+	// blocking on pool.Close; the run and reservation leases allow recovery.
+	closePool = !errors.Is(err, context.DeadlineExceeded)
+	return err
+}
+
+func serve(ctx context.Context, srv *http.Server, listener net.Listener) error {
 	errc := make(chan error, 1)
-	go func() { errc <- srv.ListenAndServe() }()
-	log.Printf("core listening on :%s", port)
+	go func() { errc <- srv.Serve(listener) }()
 	select {
 	case err := <-errc:
 		return err
 	case <-ctx.Done():
 	}
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	// Keep request contexts live as Shutdown closes listeners and drains handlers.
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
-		return err
+		return fmt.Errorf("drain HTTP requests: %w", err)
 	}
 	return nil
 }

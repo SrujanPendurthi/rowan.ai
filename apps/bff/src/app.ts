@@ -15,12 +15,38 @@ type Route = {
   handler: (req: http.IncomingMessage, res: http.ServerResponse) => void | Promise<void>;
 };
 
+async function isReady(deps: Deps): Promise<boolean> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const deadline = new Promise<false>((resolve) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        resolve(false);
+      }, 2000);
+    });
+    const query = { text: 'SELECT 1', query_timeout: 2000 };
+    const core = (deps.fetch ?? globalThis.fetch)(`${deps.config.coreUrl}/healthz`, {
+      signal: controller.signal, redirect: 'error',
+    }).then((response) => {
+      void response.body?.cancel().catch(() => {});
+      return response.ok;
+    });
+    const checks = Promise.all([deps.pool.query(query), core]).then(([, ok]) => ok);
+    return await Promise.race([checks, deadline]);
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+  }
+}
+
 export function createApp(deps: Deps): http.RequestListener {
   const routes: Route[] = [
     ...authRoutes(deps),
     ...keysRoutes(deps),
     ...proxyRoutes(deps),
-    { method: 'GET', pattern: /^\/healthz$/, handler: (_req, res) => sendJSON(res, 200, { ok: true }) },
   ];
   return (req, res) => {
     void (async () => {
@@ -30,6 +56,17 @@ export function createApp(deps: Deps): http.RequestListener {
       } catch {
         sendError(res, 404, 'not_found', 'not found');
         return;
+      }
+      if (req.method === 'GET' || req.method === 'HEAD') {
+        if (path === '/healthz') {
+          sendJSON(res, 200, { ok: true });
+          return;
+        }
+        if (path === '/readyz') {
+          const ok = await isReady(deps);
+          sendJSON(res, ok ? 200 : 503, { ok });
+          return;
+        }
       }
       if ((path === '/api' || path.startsWith('/api/')) && req.method !== 'GET' && req.method !== 'HEAD'
           && !checkOrigin(req, deps.config.webOrigin)) {

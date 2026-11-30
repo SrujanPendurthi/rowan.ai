@@ -192,3 +192,9 @@ ROWAN_WEB_DIST=/absolute/path/to/rowan/apps/web/dist   ROWAN_WEB_ORIGIN=https://
 Set `ROWAN_WEB_ORIGIN` to the exact public origin and terminate HTTPS at the deployment edge. `ROWAN_WEB_DIST` is optional; without it the BFF serves only its API. Built assets use immutable caching; HTML and SPA fallbacks use `no-cache`.
 
 Run `make db-up` then `make test` from the repository root to check Go with `-race`, BFF TypeScript and Node tests, and web TypeScript and Vitest tests. The BFF production static test uses `apps/web/dist` when present and skips when absent.
+
+### Production Compose
+
+Copy `.env.example` to `.env`, set the required values, and restrict the file to your user. From the repository root, run `docker compose -f compose.prod.yml up -d --build --wait`. Point an HTTPS reverse proxy at the BFF on `127.0.0.1:8081`. Compose keeps the database, export artifacts, and registry snapshots in named volumes.
+
+The core and BFF expose `/healthz` for liveness and `/readyz` for readiness. Run administrative commands through the core image, for example `docker compose -f compose.prod.yml exec core rowanctl --help`.

@@ -86,6 +86,11 @@ func New(deps Deps) http.Handler {
 	}
 	s := &server{Deps: deps}
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("GET /readyz", s.ready)
 	route := func(pattern string, idempotent bool, h handlerFunc) {
 		mux.HandleFunc(pattern, s.wrap(idempotent, h))
 	}
@@ -104,6 +109,17 @@ func New(deps Deps) http.Handler {
 	route("POST /v1/exports", true, (*server).exportCSV)
 	route("GET /v1/credits", false, (*server).credits)
 	return mux
+}
+
+func (s *server) ready(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	w.Header().Set("Cache-Control", "no-store")
+	if s.Pool == nil || s.Pool.Ping(ctx) != nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
 }
 
 func (s *server) wrap(idempotent bool, h handlerFunc) http.HandlerFunc {

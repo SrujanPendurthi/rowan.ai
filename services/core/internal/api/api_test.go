@@ -34,6 +34,34 @@ func TestAuthRequired(t *testing.T) {
 	wantStatus(t, e.do("GET", "/v1/credits", token, "", nil), 200)
 }
 
+func TestProbesBypassAuthAndRateLimits(t *testing.T) {
+	e := newEnv(t)
+	_, token := e.key(e.workspace(ledger.Solo), 100, 1)
+	for _, path := range []string{"/healthz", "/readyz"} {
+		for _, auth := range []string{"", token} {
+			rec := e.do("GET", path, auth, "", nil)
+			wantStatus(t, rec, 200)
+			if rec.Body.Len() != 0 || rec.Header().Get("Cache-Control") != "no-store" {
+				t.Fatalf("%s: body=%q headers=%v", path, rec.Body, rec.Header())
+			}
+		}
+	}
+	wantStatus(t, e.do("GET", "/v1/credits", token, "", nil), 200)
+	wantStatus(t, e.do("GET", "/v1/credits", token, "", nil), 429)
+}
+
+func TestProbesWhenDatabaseIsUnavailable(t *testing.T) {
+	h := New(Deps{})
+	for path, status := range map[string]int{"/healthz": 200, "/readyz": 503} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
+		wantStatus(t, rec, status)
+		if rec.Body.Len() != 0 {
+			t.Fatalf("%s leaked response details: %q", path, rec.Body)
+		}
+	}
+}
+
 func TestTokenFormat(t *testing.T) {
 	a, err := NewToken()
 	if err != nil {
