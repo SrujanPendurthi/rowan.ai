@@ -103,7 +103,7 @@ func workspaceCreate(ctx context.Context, pool *pgxpool.Pool, args []string, out
 		return fmt.Errorf("--tier must be solo, deal_team, or fund, got %q", *tier)
 	}
 	var id string
-	if err := pool.QueryRow(ctx, `INSERT INTO workspaces(name,tier) VALUES ($1,$2) RETURNING id::text`, *name, *tier).Scan(&id); err != nil {
+	if err := pool.QueryRow(ctx, `INSERT INTO workspaces(name,tier,base_tier) VALUES ($1,$2,$2) RETURNING id::text`, *name, *tier).Scan(&id); err != nil {
 		return fmt.Errorf("create workspace: %w", err)
 	}
 	_, err := fmt.Fprintf(out, "workspace_id=%s\n", id)

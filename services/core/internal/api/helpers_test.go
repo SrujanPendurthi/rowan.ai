@@ -69,7 +69,7 @@ func scalar[T any](t *testing.T, pool *pgxpool.Pool, query string, args ...any) 
 
 func (e *env) workspace(tier ledger.Tier) string {
 	e.t.Helper()
-	return scalar[string](e.t, e.pool, `INSERT INTO workspaces(name,tier) VALUES ('api',$1) RETURNING id::text`, string(tier))
+	return scalar[string](e.t, e.pool, `INSERT INTO workspaces(name,tier,base_tier) VALUES ('api',$1,$1) RETURNING id::text`, string(tier))
 }
 
 // key creates an API key and returns its id and plaintext token.

@@ -48,25 +48,22 @@ func GrantPeriod(ctx context.Context, pool *pgxpool.Pool, workspaceID string, pe
 
 // PurchasedPeriod identifies a subscription service period from a paid invoice.
 type PurchasedPeriod struct {
-	SubscriptionID string
-	Tier           Tier
-	End            time.Time
+	Tier Tier
+	End  time.Time
 }
 
-// GrantPeriodTx grants Stripe periods once per subscription and service start.
+// GrantPeriodTx allocates credits for a period. Billing checks Stripe overlap.
 // A nil purchase uses the workspace tier and gives rowanctl grants a calendar
 // month. Manual grants keep the same-date and service-window overlap checks.
 func GrantPeriodTx(ctx context.Context, tx pgx.Tx, workspaceID string, periodStart time.Time, purchase *PurchasedPeriod) (bool, error) {
 	periodStart = periodStart.UTC()
 	periodDate := periodStart.Format("2006-01-02")
 	var purchasedEnd *time.Time
-	var subscriptionID *string
 	if purchase != nil {
-		if purchase.SubscriptionID == "" || !purchase.End.After(periodStart) {
+		if !purchase.End.After(periodStart) {
 			return false, ErrInvalidRequest
 		}
 		purchasedEnd = &purchase.End
-		subscriptionID = &purchase.SubscriptionID
 	}
 	var tier Tier
 	// Serialize grants without blocking reservation foreign-key checks.
@@ -76,15 +73,14 @@ func GrantPeriodTx(ctx context.Context, tx pgx.Tx, workspaceID string, periodSta
 	var exists bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM credit_buckets
 		WHERE workspace_id=$1 AND bucket_type IN ('included','rollover') AND (
-			($5::text IS NOT NULL AND stripe_subscription_id=$5 AND granted_at=$3::timestamptz)
-			OR (period_start=$2::date AND ($5 IS NULL OR stripe_subscription_id IS NULL))
+			(period_start=$2::date AND ($4::timestamptz IS NULL OR stripe_period_end IS NULL))
 			OR ($4::timestamptz IS NOT NULL AND stripe_period_end IS NULL
 				AND (period_start::timestamp AT TIME ZONE 'UTC') < $4
 				AND ((period_start + interval '1 month') AT TIME ZONE 'UTC') > $3::timestamptz)
 			OR ($4 IS NULL AND stripe_period_end IS NOT NULL
 				AND granted_at < (($2::date + interval '1 month') AT TIME ZONE 'UTC')
 				AND stripe_period_end > ($2::date::timestamp AT TIME ZONE 'UTC'))
-		))`, workspaceID, periodDate, periodStart, purchasedEnd, subscriptionID).Scan(&exists); err != nil || exists {
+		))`, workspaceID, periodDate, periodStart, purchasedEnd).Scan(&exists); err != nil || exists {
 		return false, err
 	}
 	kind := "included"
@@ -122,7 +118,7 @@ func GrantPeriodTx(ctx context.Context, tx pgx.Tx, workspaceID string, periodSta
 			return false, err
 		}
 	}
-	err = grant(ctx, tx, workspaceID, kind, included, periodStart, periodStart.AddDate(0, 0, days), periodDate, purchasedEnd, subscriptionID)
+	err = grant(ctx, tx, workspaceID, kind, included, periodStart, periodStart.AddDate(0, 0, days), periodDate, purchasedEnd)
 	return err == nil, err
 }
 
@@ -148,7 +144,7 @@ func GrantTopupTx(ctx context.Context, tx pgx.Tx, workspaceID string, credits in
 	if err := requireWorkspace(ctx, tx, workspaceID); err != nil {
 		return err
 	}
-	return grant(ctx, tx, workspaceID, "topup", credits, at, at.AddDate(0, 0, 365), nil, nil, nil)
+	return grant(ctx, tx, workspaceID, "topup", credits, at, at.AddDate(0, 0, 365), nil, nil)
 }
 
 // invalidRequestError classifies missing identities and malformed UUID input.
@@ -165,11 +161,11 @@ func requireWorkspace(ctx context.Context, tx pgx.Tx, workspaceID string) error 
 	return tx.QueryRow(ctx, `SELECT id::text FROM workspaces WHERE id=$1 FOR KEY SHARE`, workspaceID).Scan(&id)
 }
 
-func grant(ctx context.Context, tx pgx.Tx, workspaceID, kind string, credits int64, at, expires time.Time, period any, purchasedEnd *time.Time, subscriptionID *string) error {
+func grant(ctx context.Context, tx pgx.Tx, workspaceID, kind string, credits int64, at, expires time.Time, period any, purchasedEnd *time.Time) error {
 	var id int64
 	if err := tx.QueryRow(ctx, `INSERT INTO credit_buckets
-		(workspace_id, bucket_type, granted, balance_remaining, granted_at, expires_at, period_start, stripe_period_end, stripe_subscription_id)
-		VALUES ($1,$2,$3,$3,$4,$5,$6,$7,$8) RETURNING id`, workspaceID, kind, credits, at, expires, period, purchasedEnd, subscriptionID).Scan(&id); err != nil {
+		(workspace_id, bucket_type, granted, balance_remaining, granted_at, expires_at, period_start, stripe_period_end)
+		VALUES ($1,$2,$3,$3,$4,$5,$6,$7) RETURNING id`, workspaceID, kind, credits, at, expires, period, purchasedEnd).Scan(&id); err != nil {
 		return err
 	}
 	_, err := tx.Exec(ctx, `INSERT INTO credit_ledger_entries

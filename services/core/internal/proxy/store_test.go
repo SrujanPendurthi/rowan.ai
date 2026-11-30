@@ -24,7 +24,7 @@ func seed(t *testing.T, observed time.Time) (*pgxpool.Pool, string) {
 	pool := testdb.New(t)
 	ctx := context.Background()
 	var ws string
-	if err := pool.QueryRow(ctx, `INSERT INTO workspaces(name,tier) VALUES ('p','solo') RETURNING id::text`).Scan(&ws); err != nil {
+	if err := pool.QueryRow(ctx, `INSERT INTO workspaces(name,tier,base_tier) VALUES ('p','solo','solo') RETURNING id::text`).Scan(&ws); err != nil {
 		t.Fatal(err)
 	}
 	var company string

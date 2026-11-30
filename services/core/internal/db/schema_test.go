@@ -15,7 +15,7 @@ func schemaFixture(t *testing.T) (*pgxpool.Pool, string, string, string) {
 	pool := testdb.New(t)
 	ctx := context.Background()
 	var workspace, company, record string
-	if err := pool.QueryRow(ctx, "INSERT INTO workspaces (name, tier) VALUES ('test', 'solo') RETURNING id").Scan(&workspace); err != nil {
+	if err := pool.QueryRow(ctx, "INSERT INTO workspaces (name, tier, base_tier) VALUES ('test', 'solo', 'solo') RETURNING id").Scan(&workspace); err != nil {
 		t.Fatal(err)
 	}
 	if err := pool.QueryRow(ctx, "INSERT INTO canonical_companies (workspace_id, display_name) VALUES ($1, 'test') RETURNING id", workspace).Scan(&company); err != nil {

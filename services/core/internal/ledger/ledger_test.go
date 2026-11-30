@@ -19,8 +19,8 @@ var testNow = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 func seedWorkspace(t *testing.T, pool *pgxpool.Pool, tier Tier) string {
 	t.Helper()
 	var id string
-	err := pool.QueryRow(context.Background(), `INSERT INTO workspaces (name, tier, created_at)
-		VALUES ('ledger test', $1, $2) RETURNING id::text`, string(tier), testNow).Scan(&id)
+	err := pool.QueryRow(context.Background(), `INSERT INTO workspaces (name, tier, base_tier, created_at)
+		VALUES ('ledger test', $1, $1, $2) RETURNING id::text`, string(tier), testNow).Scan(&id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -605,7 +605,7 @@ func TestGrantPeriodTxConcurrentWithReserveSettleAndExpire(t *testing.T) {
 			}
 			defer tx.Rollback(ctx)
 			granted, err := GrantPeriodTx(ctx, tx, workspace, start, &PurchasedPeriod{
-				SubscriptionID: "sub_concurrent", Tier: DealTeam, End: start.AddDate(0, 1, 0),
+				Tier: DealTeam, End: start.AddDate(0, 1, 0),
 			})
 			if err != nil || !granted {
 				t.Fatalf("grant = %v, %v", granted, err)

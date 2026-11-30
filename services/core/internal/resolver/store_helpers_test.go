@@ -16,7 +16,7 @@ var resolverNow = time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
 
 func seedWorkspace(t *testing.T, pool *pgxpool.Pool) string {
 	t.Helper()
-	return seedID(t, pool, `INSERT INTO workspaces(name,tier) VALUES ('resolver','solo') RETURNING id::text`)
+	return seedID(t, pool, `INSERT INTO workspaces(name,tier,base_tier) VALUES ('resolver','solo','solo') RETURNING id::text`)
 }
 
 func seedID(t *testing.T, pool *pgxpool.Pool, query string, args ...any) string {

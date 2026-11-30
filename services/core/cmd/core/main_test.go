@@ -38,7 +38,7 @@ func TestShutdownDrainsEnrichmentAndReplayDoesNotChargeAgain(t *testing.T) {
 	defer deadline()
 	now := time.Now().UTC()
 	var ws string
-	if err := pool.QueryRow(ctx, "INSERT INTO workspaces(name,tier) VALUES ('shutdown','solo') RETURNING id::text").Scan(&ws); err != nil {
+	if err := pool.QueryRow(ctx, "INSERT INTO workspaces(name,tier,base_tier) VALUES ('shutdown','solo','solo') RETURNING id::text").Scan(&ws); err != nil {
 		t.Fatal(err)
 	}
 	if err := ledger.GrantTopup(ctx, pool, ws, 10, now); err != nil {

@@ -60,7 +60,7 @@ func seed(t *testing.T, tier ledger.Tier) fixture {
 			t.Fatal(err)
 		}
 	}
-	mustScan(`INSERT INTO workspaces(name,tier) VALUES ('Export',$1) RETURNING id::text`, []any{tier}, &f.req.WorkspaceID)
+	mustScan(`INSERT INTO workspaces(name,tier,base_tier) VALUES ('Export',$1,$1) RETURNING id::text`, []any{tier}, &f.req.WorkspaceID)
 	mustScan(`INSERT INTO buy_boxes(workspace_id,name,criteria) VALUES ($1,'Box','{}') RETURNING id::text`, []any{f.req.WorkspaceID}, &f.req.BuyBoxID)
 	mustScan(`INSERT INTO canonical_companies(workspace_id,display_name) VALUES ($1,'Acme') RETURNING id::text`, []any{f.req.WorkspaceID}, &f.company)
 	mustScan(`INSERT INTO source_records(workspace_id,source_system,external_ref,payload,content_hash,fetched_at)
@@ -192,7 +192,7 @@ func TestExportInvalidRequest(t *testing.T) {
 func TestExportWorkspaceIsolation(t *testing.T) {
 	f := seed(t, ledger.Solo)
 	var other string
-	if err := f.pool.QueryRow(context.Background(), `INSERT INTO workspaces(name,tier) VALUES ('Other','fund') RETURNING id::text`).Scan(&other); err != nil {
+	if err := f.pool.QueryRow(context.Background(), `INSERT INTO workspaces(name,tier,base_tier) VALUES ('Other','fund','fund') RETURNING id::text`).Scan(&other); err != nil {
 		t.Fatal(err)
 	}
 	f.req.WorkspaceID = other

@@ -20,7 +20,7 @@ func seedID(t *testing.T, tx pgx.Tx, query string, args ...any) string {
 	return id
 }
 func seedWorkspace(t *testing.T, tx pgx.Tx) string {
-	return seedID(t, tx, `INSERT INTO workspaces(name,tier) VALUES ('test','solo') RETURNING id`)
+	return seedID(t, tx, `INSERT INTO workspaces(name,tier,base_tier) VALUES ('test','solo','solo') RETURNING id`)
 }
 func seedBox(t *testing.T, tx pgx.Tx, workspace string) string {
 	return seedID(t, tx, `INSERT INTO buy_boxes(workspace_id,name,criteria) VALUES ($1,'test','{"revenue_min_cents":20,"states_in":["TX"]}') RETURNING id`, workspace)

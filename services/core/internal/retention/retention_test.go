@@ -31,7 +31,7 @@ func scalar[T any](t *testing.T, pool *pgxpool.Pool, sql string, args ...any) T 
 
 func workspace(t *testing.T, pool *pgxpool.Pool) string {
 	t.Helper()
-	return scalar[string](t, pool, "INSERT INTO workspaces(name,tier) VALUES ('retention','solo') RETURNING id::text")
+	return scalar[string](t, pool, "INSERT INTO workspaces(name,tier,base_tier) VALUES ('retention','solo','solo') RETURNING id::text")
 }
 
 func TestSessionsMapsLockTimeout(t *testing.T) {

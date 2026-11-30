@@ -39,7 +39,7 @@ func TestRetentionCLIIsDryByDefault(t *testing.T) {
 	pool := testdb.New(t)
 	ctx := t.Context()
 	if _, err := pool.Exec(ctx, `WITH ws AS (
-		INSERT INTO workspaces(name,tier) VALUES ('retention','solo') RETURNING id
+		INSERT INTO workspaces(name,tier,base_tier) VALUES ('retention','solo','solo') RETURNING id
 	) INSERT INTO idempotency_records(workspace_id,key,request_hash,state,created_at)
 		SELECT id,'old','hash','done',now()-interval '8 days' FROM ws`); err != nil {
 		t.Fatal(err)

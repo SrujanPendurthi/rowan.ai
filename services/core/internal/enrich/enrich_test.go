@@ -35,7 +35,7 @@ func scalar[T any](t *testing.T, pool *pgxpool.Pool, query string, args ...any) 
 
 func seedWorkspace(t *testing.T, pool *pgxpool.Pool, tier ledger.Tier) string {
 	t.Helper()
-	return scalar[string](t, pool, `INSERT INTO workspaces(name,tier) VALUES ('enrich',$1) RETURNING id::text`, string(tier))
+	return scalar[string](t, pool, `INSERT INTO workspaces(name,tier,base_tier) VALUES ('enrich',$1,$1) RETURNING id::text`, string(tier))
 }
 
 func seedKey(t *testing.T, pool *pgxpool.Pool, workspace string) string {

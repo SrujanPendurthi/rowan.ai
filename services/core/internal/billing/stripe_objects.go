@@ -46,13 +46,13 @@ type stripePriceRef struct {
 // https://docs.stripe.com/api/subscriptions/object
 // Since Basil the period is on the subscription item, not the subscription.
 type stripeSubscription struct {
-	ID       string           `json:"id"`
-	Customer string           `json:"customer"`
-	Status   string           `json:"status"`
-	Created  int64            `json:"created"`
-	EndedAt  int64            `json:"ended_at"`
-	Metadata checkoutMetadata `json:"metadata"`
-	Items    struct {
+	ID                string           `json:"id"`
+	Customer          string           `json:"customer"`
+	Status            string           `json:"status"`
+	CancelAtPeriodEnd bool             `json:"cancel_at_period_end"`
+	CancelAt          int64            `json:"cancel_at"`
+	Metadata          checkoutMetadata `json:"metadata"`
+	Items             struct {
 		Data    []stripeSubscriptionItem `json:"data"`
 		HasMore bool                     `json:"has_more"`
 	} `json:"items"`
@@ -101,6 +101,9 @@ type stripeInvoiceLine struct {
 			Subscription string `json:"subscription"`
 			Proration    *bool  `json:"proration"`
 		} `json:"subscription_item_details"`
+		InvoiceItem struct {
+			Proration bool `json:"proration"`
+		} `json:"invoice_item_details"`
 	} `json:"parent"`
 	Period struct {
 		Start int64 `json:"start"`

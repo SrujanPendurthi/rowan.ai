@@ -41,7 +41,7 @@ func newBillingFixture(t *testing.T) *billingFixture {
 	}
 	intake := NewIntake(pool, []string{"fake_secret"}, NewProcessor(cfg, func() time.Time { return billingNow }))
 	var workspace string
-	if err := pool.QueryRow(t.Context(), `INSERT INTO workspaces (name,tier) VALUES ('billing','solo') RETURNING id::text`).Scan(&workspace); err != nil {
+	if err := pool.QueryRow(t.Context(), `INSERT INTO workspaces (name,tier,base_tier) VALUES ('billing','solo','solo') RETURNING id::text`).Scan(&workspace); err != nil {
 		t.Fatal(err)
 	}
 	return &billingFixture{t: t, pool: pool, intake: intake, workspace: workspace}
@@ -139,24 +139,33 @@ func (f *billingFixture) outcome(id string, issue eventIssue, processed bool) {
 
 func TestStripeInvoiceWaitsForCheckoutAndStoredRetry(t *testing.T) {
 	f := newBillingFixture(t)
-	start := billingNow.AddDate(0, 0, -5)
-	invoice := paidInvoice("in_delayed", "", "price_solo", start)
+	start := billingNow.AddDate(0, -4, 0)
+	invoice := paidInvoice("in_delayed", "", "price_team", start)
 	invoice["client_reference_id"] = f.workspace // Untrusted, even if it names a real workspace.
 	invoice["metadata"] = map[string]any{"rowan_workspace_id": f.workspace}
-	f.deliver("evt_delayed", "invoice.paid", start, invoice, issueMissingLink)
+	body := billingPayload(t, "evt_delayed", "invoice.paid", start, invoice, nil)
+	if err := f.intake.Receive(t.Context(), body, testSignature(body, "fake_secret", start), start); err != issueMissingLink {
+		t.Fatalf("original delivery returned %v", err)
+	}
+	if _, err := f.pool.Exec(t.Context(), `UPDATE billing_events
+		SET link_retry_at=clock_timestamp()-interval '4 months' WHERE event_id='evt_delayed'`); err != nil {
+		t.Fatal(err)
+	}
 	f.outcome("evt_delayed", issueMissingLink, false)
 	if err := f.intake.retryLinked(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	f.outcome("evt_delayed", issueMissingLink, false)
 	billingValue(f, 0, `SELECT count(*) FROM billing_grants`)
-	f.deliver("evt_checkout", "checkout.session.completed", start.Add(time.Minute), checkout(f.workspace, "subscription", "paid"), nil)
+	f.deliver("evt_checkout", "checkout.session.completed", billingNow, checkout(f.workspace, "subscription", "paid"), nil)
 	if err := f.intake.retryLinked(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	f.outcome("evt_delayed", "", true)
-	billingValue(f, int64(500), `SELECT credits FROM billing_grants WHERE source_id='in_delayed' AND workspace_id=$1`, f.workspace)
+	billingValue(f, int64(2500), `SELECT credits FROM billing_grants WHERE source_id='in_delayed' AND workspace_id=$1`, f.workspace)
 	f.deliver("evt_delayed", "invoice.paid", start, invoice, nil)
+	f.tier("solo")
+	billingValue(f, 1, `SELECT count(*) FROM billing_paid_periods`)
 	billingValue(f, 1, `SELECT count(*) FROM credit_buckets`)
 	f.invariants()
 }
@@ -170,7 +179,6 @@ func TestStripePlanChangeAndReverseDeliveryUseInvoicePriceAndPeriod(t *testing.T
 	f.deliver("evt_updated", "customer.subscription.updated", change, subscription("", subID, "price_team", "active", first), nil)
 	f.deliver("evt_stale_update", "customer.subscription.updated", first.Add(time.Minute), subscription("", subID, "price_fund", "active", first), nil)
 	f.tier("solo")
-	billingValue(f, "deal_team", `SELECT subscription_tier FROM billing_accounts`)
 
 	proration := paidInvoice("in_proration", "", "price_team", change)
 	proration["billing_reason"] = "subscription_update"
@@ -182,6 +190,7 @@ func TestStripePlanChangeAndReverseDeliveryUseInvoicePriceAndPeriod(t *testing.T
 		recurringLine("price_team", change, true), recurringLine("price_team", next, false),
 	}}
 	f.deliver("evt_next", "invoice.paid", next, renewal, nil)
+	f.outcome("evt_next", issueProration, true)
 	initial := paidInvoice("in_first", "", "price_solo", first)
 	initial["billing_reason"] = "subscription_create"
 	f.deliver("evt_first", "invoice.paid", first, initial, nil)
@@ -218,11 +227,11 @@ func TestStripePlanChangeKeepsAlreadyGrantedCredits(t *testing.T) {
 	billingValue(f, int64(500), `SELECT balance_remaining FROM credit_buckets WHERE bucket_type='rollover'`)
 }
 
-func TestStripeManualAndInvoiceGrantsShareUTCDate(t *testing.T) {
+func TestStripeManualAndInvoiceGrantOverlap(t *testing.T) {
 	for _, manualFirst := range []bool{true, false} {
 		t.Run(fmt.Sprintf("manual_first_%v", manualFirst), func(t *testing.T) {
 			f := newBillingFixture(t)
-			start := billingNow.AddDate(0, 0, -2)
+			start := billingNow.Add(-time.Hour)
 			manualStart := time.Date(start.Year(), start.Month(), 1, 0, 0, 0, 0, time.UTC)
 			manual := func() {
 				if err := ledger.GrantPeriod(t.Context(), f.pool, f.workspace, manualStart); err != nil {
@@ -245,6 +254,8 @@ func TestStripeManualAndInvoiceGrantsShareUTCDate(t *testing.T) {
 				billingValue(f, int64(2500), `SELECT granted FROM credit_buckets`)
 			}
 			billingValue(f, 1, `SELECT count(*) FROM credit_buckets`)
+			billingValue(f, 1, `SELECT count(*) FROM billing_paid_periods`)
+			f.tier("deal_team")
 		})
 	}
 }
@@ -264,6 +275,8 @@ func TestStripeRejectsIneligibleInvoices(t *testing.T) {
 		{"fractional quantity", func(o map[string]any) { invoiceLine(o)["quantity_decimal"] = "1.5" }, issueQuantity},
 		{"no subscription", func(o map[string]any) { delete(o, "parent") }, issuePaidInvoice},
 		{"zero total", func(o map[string]any) { o["total"] = 0 }, issuePaidInvoice},
+		{"negative line", func(o map[string]any) { invoiceLine(o)["amount"] = -1 }, issuePaidInvoice},
+		{"quantity over one", func(o map[string]any) { invoiceLine(o)["quantity"] = 2 }, issueQuantity},
 		{"proration only", func(o map[string]any) {
 			o["lines"] = map[string]any{"data": []map[string]any{recurringLine("price_solo", start, true)}}
 		}, issuePaidInvoice},
@@ -286,6 +299,7 @@ func TestStripeRejectsIneligibleInvoices(t *testing.T) {
 			f.outcome(id, tc.issue, true)
 			billingValue(f, 0, `SELECT count(*) FROM billing_grants`)
 			billingValue(f, 0, `SELECT count(*) FROM credit_buckets`)
+			billingValue(f, 0, `SELECT count(*) FROM billing_paid_periods`)
 		})
 	}
 }
@@ -307,9 +321,6 @@ func TestStripeFlagsWorkspaceAccountAndVersionMismatches(t *testing.T) {
 	badCustomer["customer"] = "cus_someone_else"
 	f.deliver("evt_customer_mismatch", "invoice.paid", start, badCustomer, nil)
 	f.outcome("evt_customer_mismatch", issueLinkMismatch, true)
-	badSub := subscription(f.workspace, "sub_someone_else", "price_team", "active", start)
-	f.deliver("evt_sub_mismatch", "customer.subscription.created", start, badSub, issueReplacementPending)
-	f.outcome("evt_sub_mismatch", issueReplacementPending, false)
 	for i, tc := range []struct {
 		env   map[string]any
 		issue eventIssue
@@ -328,7 +339,7 @@ func TestStripeFlagsWorkspaceAccountAndVersionMismatches(t *testing.T) {
 	}
 	billingValue(f, 1, `SELECT count(*) FROM billing_accounts`)
 	billingValue(f, 0, `SELECT count(*) FROM billing_grants`)
-	for _, issue := range []eventIssue{issueMissingWS, issueLinkMismatch, issueReplacementPending, issueForeignAccount, issueVersion} {
+	for _, issue := range []eventIssue{issueMissingWS, issueLinkMismatch, issueForeignAccount, issueVersion} {
 		if !strings.Contains(alerts.String(), "reason="+string(issue)) {
 			t.Errorf("missing operator warning for %s", issue)
 		}
@@ -361,95 +372,37 @@ func TestStripePacksArePaidFixedAndDedupedByPayment(t *testing.T) {
 	billingValue(f, 1, `SELECT count(*) FROM billing_grants`)
 }
 
-func TestStripeFailureCancellationAndMoneyReversals(t *testing.T) {
+func TestStripeFlagsWithoutClawback(t *testing.T) {
 	f := newBillingFixture(t)
 	start := billingNow.AddDate(0, 0, -10)
-	end := start.AddDate(0, 1, 0)
-	f.deliver("evt_create", "customer.subscription.created", start, subscription(f.workspace, subID, "price_team", "active", start), nil)
+	f.deliver("evt_paid", "invoice.paid", start, paidInvoice("in_cycle", f.workspace, "price_team", start), nil)
 	failed := paidInvoice("in_cycle", "", "price_team", start)
 	failed["status"] = "open"
-	f.deliver("evt_failed", "invoice.payment_failed", start.Add(time.Second), failed, nil)
-	billingValue(f, "past_due", `SELECT status FROM billing_accounts`)
-	billingValue(f, 0, `SELECT count(*) FROM billing_grants`)
-	paidAt := start.Add(time.Minute)
-	paid := paidInvoice("in_cycle", "", "price_team", start)
-	f.deliver("evt_paid", "invoice.paid", paidAt, paid, nil)
-	f.deliver("evt_stale_failure", "invoice.payment_failed", start.Add(2*time.Second), failed, nil)
-	billingValue(f, "active", `SELECT status FROM billing_accounts`)
+	scheduled := subscription("", subID, "price_team", "active", start)
+	scheduled["cancel_at_period_end"] = true
 	for _, tc := range []struct {
-		id, typ string
-		issue   eventIssue
+		typ    string
+		object map[string]any
+		issue  eventIssue
 	}{
-		{"evt_refund", "charge.refunded", issueRefund},
-		{"evt_dispute", "charge.dispute.created", issueDispute},
+		{"invoice.payment_failed", failed, issuePaymentFailed},
+		{"charge.refunded", map[string]any{"id": "ch_original"}, issueRefund},
+		{"charge.dispute.created", map[string]any{"id": "dp_original"}, issueDispute},
+		{"credit_note.created", map[string]any{"id": "cn_original"}, issueCreditNote},
+		{"credit_note.updated", map[string]any{"id": "cn_original"}, issueCreditNote},
+		{"credit_note.voided", map[string]any{"id": "cn_original"}, issueCreditNote},
+		{"customer.subscription.updated", scheduled, issueCancellation},
+		{"customer.subscription.deleted", subscription("", subID, "price_team", "canceled", start), issueCancellation},
 	} {
-		f.deliver(tc.id, tc.typ, billingNow, map[string]any{"id": "ch_original"}, nil)
-		f.outcome(tc.id, tc.issue, true)
-	}
-	ended := billingNow.Add(-time.Hour)
-	deletion := subscription("", subID, "price_team", "canceled", start)
-	deletion["ended_at"] = ended.Unix()
-	f.deliver("evt_deleted", "customer.subscription.deleted", ended, deletion, nil)
-	f.deliver("evt_same_second_update", "customer.subscription.updated", ended, subscription("", subID, "price_fund", "active", start), nil)
-	f.deliver("evt_invoice_after_cancel", "invoice.paid", ended.Add(time.Minute), paidInvoice("in_after_cancel", "", "price_team", end), nil)
-	f.outcome("evt_invoice_after_cancel", issueCanceledInvoice, true)
-	billingValue(f, "canceled", `SELECT status FROM billing_accounts`)
-	billingValue(f, 1, `SELECT count(*) FROM billing_grants`)
-	for _, sweep := range []struct {
-		when time.Time
-		want string
-	}{{end.Add(-time.Second), "deal_team"}, {end, "solo"}} {
-		if err := f.intake.downgradeCanceled(t.Context(), sweep.when); err != nil {
-			t.Fatal(err)
-		}
-		billingValue(f, sweep.want, `SELECT tier FROM workspaces WHERE id=$1`, f.workspace)
-		billingValue(f, sweep.want, `SELECT tier FROM billing_accounts`)
+		id := "evt_" + strings.ReplaceAll(tc.typ, ".", "_")
+		f.deliver(id, tc.typ, billingNow, tc.object, nil)
+		f.outcome(id, tc.issue, true)
+		f.tier("deal_team")
 		billingValue(f, int64(2500), `SELECT balance_remaining FROM credit_buckets`)
-		f.invariants()
 	}
-}
-
-func TestLatePaymentForOlderPeriodKeepsCurrentFailure(t *testing.T) {
-	f := newBillingFixture(t)
-	current := billingNow.AddDate(0, 0, -2)
-	previous := current.AddDate(0, -1, 0)
-	f.deliver("evt_latest_state", "customer.subscription.created", current, subscription(f.workspace, subID, "price_team", "active", current), nil)
-	failed := paidInvoice("in_failed_renewal", "", "price_team", current)
-	failed["status"] = "open"
-	f.deliver("evt_failed_renewal", "invoice.payment_failed", current.Add(time.Minute), failed, nil)
-	f.deliver("evt_previous_paid_late", "invoice.paid", billingNow, paidInvoice("in_previous_paid", "", "price_solo", previous), nil)
-	billingValue(f, int64(500), `SELECT credits FROM billing_grants WHERE source_id='in_previous_paid'`)
-	billingValue(f, "past_due", `SELECT status FROM billing_accounts`)
-}
-
-func TestStripeReplacementKeepsCanceledSubscriptionHistory(t *testing.T) {
-	f := newBillingFixture(t)
-	start := billingNow.AddDate(0, -1, 0)
-	ended := billingNow.Add(-time.Hour)
-	f.deliver("evt_canceled", "customer.subscription.deleted", ended, subscription(f.workspace, subID, "price_team", "canceled", start), nil)
-	newInvoice := paidInvoice("in_replacement", "", "price_fund", billingNow)
-	newInvoice["parent"].(map[string]any)["subscription_details"].(map[string]any)["subscription"] = "sub_replacement"
-	line := recurringLine("price_fund", billingNow, false)
-	line["parent"].(map[string]any)["subscription_item_details"].(map[string]any)["subscription"] = "sub_replacement"
-	newInvoice["lines"] = map[string]any{"data": []map[string]any{line}}
-	f.deliver("evt_new_invoice_before_state", "invoice.paid", billingNow, newInvoice, issueMissingLink)
-	replacement := subscription("", "sub_replacement", "price_fund", "active", billingNow)
-	f.deliver("evt_replacement", "customer.subscription.created", billingNow, replacement, nil)
-	if err := f.intake.retryLinked(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	f.outcome("evt_new_invoice_before_state", "", true)
-	billingValue(f, int64(7500), `SELECT credits FROM billing_grants WHERE source_id='in_replacement'`)
-	f.invariants()
-	f.deliver("evt_old_paid", "invoice.paid", start, paidInvoice("in_old", "", "price_team", start), nil)
-	f.deliver("evt_old_failed", "invoice.payment_failed", billingNow, func() map[string]any {
-		obj := paidInvoice("in_old_failed", "", "price_team", start)
-		obj["status"] = "open"
-		return obj
-	}(), nil)
-	billingValue(f, int64(2500), `SELECT credits FROM billing_grants WHERE source_id='in_old'`)
-	billingValue(f, "fund", `SELECT tier FROM workspaces WHERE id=$1`, f.workspace)
-	billingValue(f, "active", `SELECT status FROM billing_accounts WHERE subscription_id='sub_replacement'`)
+	billingValue(f, "canceled", `SELECT status FROM billing_accounts`)
+	billingValue(f, true, `SELECT renewal_at IS NULL FROM billing_accounts`)
+	billingValue(f, 1, `SELECT count(*) FROM billing_grants`)
 }
 
 func TestStripeConcurrentEventsAndReservations(t *testing.T) {
@@ -501,17 +454,20 @@ func TestStripeLedgerFailureRollsBackSourceAndRetries(t *testing.T) {
 		FOR EACH ROW EXECUTE FUNCTION reject_billing_grant()`); err != nil {
 		t.Fatal(err)
 	}
-	invoice := paidInvoice("in_rollback", f.workspace, "price_solo", billingNow)
+	invoice := paidInvoice("in_rollback", f.workspace, "price_team", billingNow)
 	f.deliver("evt_rollback", "invoice.paid", billingNow, invoice, errProcessEvent)
 	f.outcome("evt_rollback", "processing_failed", false)
+	f.tier("solo")
 	billingValue(f, 0, `SELECT count(*) FROM billing_grants`)
 	billingValue(f, 0, `SELECT count(*) FROM billing_accounts`)
+	billingValue(f, 0, `SELECT count(*) FROM billing_paid_periods`)
 	billingValue(f, 0, `SELECT count(*) FROM credit_buckets`)
 	if _, err := f.pool.Exec(ctx, `DROP TRIGGER reject_entry ON credit_ledger_entries`); err != nil {
 		t.Fatal(err)
 	}
 	f.deliver("evt_rollback", "invoice.paid", billingNow, invoice, nil)
 	f.outcome("evt_rollback", "", true)
+	f.tier("deal_team")
 	billingValue(f, 1, `SELECT count(*) FROM billing_grants`)
 	billingValue(f, 1, `SELECT count(*) FROM credit_buckets`)
 }

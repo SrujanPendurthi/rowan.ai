@@ -48,6 +48,8 @@ test('signup, normalized login, transactional duplicates, logout, and absolute e
   assert.deepEqual(accountSchema.parse(await me.json()), account);
   assert.equal(account.user.email, 'founder@example.com');
   assert.equal(account.workspace.tier, 'solo');
+  const workspace = await pool.query<{ base_tier: string }>('SELECT base_tier FROM workspaces WHERE id = $1', [account.workspace.id]);
+  assert.equal(workspace.rows[0]?.base_tier, account.workspace.tier);
   const duplicate = await client.request('POST', '/api/auth/signup', {
     body: { email: 'founder@example.com', password, workspace_name: 'Duplicate' },
   });

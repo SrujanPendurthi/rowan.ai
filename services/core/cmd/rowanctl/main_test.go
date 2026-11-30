@@ -44,6 +44,10 @@ func TestSeedFlow(t *testing.T) {
 	}
 
 	ws := field(do("workspace", "create", "--name", "acme", "--tier", "solo"), "workspace_id")
+	var tiersMatch bool
+	if err := pool.QueryRow(ctx, `SELECT tier='solo' AND base_tier=tier FROM workspaces WHERE id=$1`, ws).Scan(&tiersMatch); err != nil || !tiersMatch {
+		t.Fatalf("workspace tiers do not match: %v", err)
+	}
 	keyOut := do("key", "create", "--workspace", ws, "--cap", "50", "--rate", "30")
 	token := field(keyOut, "token")
 	var stored int

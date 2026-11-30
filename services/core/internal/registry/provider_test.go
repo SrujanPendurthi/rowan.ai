@@ -209,7 +209,7 @@ func TestRegistryEnrichAutoMerge(t *testing.T) {
 	pool := providerPool(t)
 	ctx := context.Background()
 	var ws string
-	if err := pool.QueryRow(ctx, `INSERT INTO workspaces(name,tier) VALUES ('reg',$1) RETURNING id::text`, string(ledger.Solo)).Scan(&ws); err != nil {
+	if err := pool.QueryRow(ctx, `INSERT INTO workspaces(name,tier,base_tier) VALUES ('reg',$1,$1) RETURNING id::text`, string(ledger.Solo)).Scan(&ws); err != nil {
 		t.Fatal(err)
 	}
 	if err := ledger.GrantTopup(ctx, pool, ws, 10, providerNow); err != nil {

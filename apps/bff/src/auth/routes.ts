@@ -32,7 +32,7 @@ export function authRoutes(deps: Deps) {
           await db.query('BEGIN');
           const timestamp = now();
           const workspace = (await db.query<Workspace>(
-            "INSERT INTO workspaces (name, tier, created_at) VALUES ($1, 'solo', $2) RETURNING id, name, tier",
+            "INSERT INTO workspaces (name, tier, base_tier, created_at) VALUES ($1, 'solo', 'solo', $2) RETURNING id, name, tier",
             [body.workspace_name, timestamp],
           )).rows[0]!;
           const user = (await db.query<User>(

@@ -3,11 +3,12 @@ package billing
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"testing"
 	"time"
 )
 
-const replacementSub = "sub_replacement"
+const secondSub = "sub_second"
 
 func invoiceForSubscription(id, workspace, sub, price string, start time.Time) map[string]any {
 	invoice := paidInvoice(id, workspace, price, start)
@@ -29,237 +30,6 @@ func (f *billingFixture) tier(want string) {
 	billingValue(f, want, `SELECT tier FROM workspaces WHERE id=$1`, f.workspace)
 }
 
-func TestStripeTierRequiresPaidActivePeriodInEitherOrder(t *testing.T) {
-	for _, invoiceFirst := range []bool{false, true} {
-		t.Run(fmt.Sprintf("invoice_first_%v", invoiceFirst), func(t *testing.T) {
-			f := newBillingFixture(t)
-			start := billingNow.Add(-time.Hour)
-			invoice := paidInvoice("in_paid", f.workspace, "price_team", start)
-			sub := subscription(f.workspace, subID, "price_team", "active", start)
-			pay := func() { f.deliver("evt_paid", "invoice.paid", start, invoice, nil) }
-			activate := func() { f.deliver("evt_active", "customer.subscription.updated", start, sub, nil) }
-
-			if invoiceFirst {
-				pay()
-				f.tier("solo")
-				activate()
-			} else {
-				activate()
-				f.tier("solo")
-				pay()
-			}
-			f.tier("deal_team")
-			f.deliver("evt_upgrade", "customer.subscription.updated", start.Add(time.Second),
-				subscription("", subID, "price_fund", "active", start), nil)
-			f.tier("deal_team")
-		})
-	}
-}
-
-func TestStripeNonEntitledStatesPreserveOnlyPreviouslyPaidTier(t *testing.T) {
-	for _, state := range []string{"incomplete", "trialing", "past_due", "unpaid", "paused", "canceled", "incomplete_expired"} {
-		t.Run(state, func(t *testing.T) {
-			f := newBillingFixture(t)
-			start := billingNow.Add(-time.Hour)
-			end := start.AddDate(0, 1, 0)
-			f.deliver("evt_active", "customer.subscription.created", start,
-				subscription(f.workspace, subID, "price_team", "active", start), nil)
-			f.deliver("evt_paid", "invoice.paid", start, paidInvoice("in_paid", "", "price_team", start), nil)
-			f.tier("deal_team")
-			// A fresh unpaid snapshot may point at a different price and period.
-			at := start.Add(time.Second)
-			snapshot := subscription("", subID, "price_fund", state, end)
-			snapshot["created"] = start.Unix()
-			f.deliver("evt_state", "customer.subscription.updated", at, snapshot, nil)
-			f.tier("deal_team")
-			for _, sweep := range []struct {
-				at   time.Time
-				tier string
-			}{{end.Add(-time.Second), "deal_team"}, {end, "solo"}} {
-				if err := f.intake.downgradeCanceled(t.Context(), sweep.at); err != nil {
-					t.Fatal(err)
-				}
-				f.tier(sweep.tier)
-				f.invariants()
-			}
-		})
-	}
-}
-
-func TestStripeIncompleteExpiredKeepsBaselineAndFreesWorkspace(t *testing.T) {
-	f := newBillingFixture(t)
-	if _, err := f.pool.Exec(t.Context(), `UPDATE workspaces SET tier='deal_team' WHERE id=$1`, f.workspace); err != nil {
-		t.Fatal(err)
-	}
-	start := billingNow.Add(-time.Hour)
-	f.deliver("evt_incomplete", "customer.subscription.created", start,
-		subscription(f.workspace, subID, "price_fund", "incomplete", start), nil)
-	f.tier("deal_team")
-	at := start.Add(time.Minute)
-	f.deliver("evt_expired", "customer.subscription.updated", at,
-		subscription("", subID, "price_fund", "incomplete_expired", start), nil)
-	f.tier("deal_team")
-	f.deliver("evt_replacement", "customer.subscription.created", at,
-		subscription("", replacementSub, "price_fund", "active", at), nil)
-	f.tier("deal_team")
-	billingValue(f, replacementSub, `SELECT subscription_id FROM billing_accounts`)
-	f.deliver("evt_paid", "invoice.paid", at, invoiceForSubscription("in_new", "", replacementSub, "price_fund", at), nil)
-	f.tier("fund")
-}
-
-func TestStripeReplacementWaitsForTerminalStateAtSameSecond(t *testing.T) {
-	for _, replacementFirst := range []bool{false, true} {
-		t.Run(fmt.Sprintf("replacement_first_%v", replacementFirst), func(t *testing.T) {
-			f := newBillingFixture(t)
-			start := billingNow.Add(-time.Hour)
-			at := start.Add(time.Minute)
-			f.deliver("evt_old", "customer.subscription.created", start,
-				subscription(f.workspace, subID, "price_team", "active", start), nil)
-			cancel := func() {
-				f.deliver("evt_canceled", "customer.subscription.deleted", at,
-					subscription("", subID, "price_team", "canceled", start), nil)
-			}
-			replacement := subscription("", replacementSub, "price_fund", "active", at)
-			if replacementFirst {
-				f.deliver("evt_replacement", "customer.subscription.created", at, replacement, issueReplacementPending)
-				f.outcome("evt_replacement", issueReplacementPending, false)
-				billingValue(f, subID, `SELECT subscription_id FROM billing_accounts`)
-				cancel()
-				if err := f.intake.retryLinked(t.Context()); err != nil {
-					t.Fatal(err)
-				}
-			} else {
-				cancel()
-				f.deliver("evt_replacement", "customer.subscription.created", at, replacement, nil)
-			}
-			f.outcome("evt_replacement", "", true)
-			billingValue(f, replacementSub, `SELECT subscription_id FROM billing_accounts`)
-			f.invariants()
-		})
-	}
-}
-
-func TestStripeOverlappingSubscriptionStaysFlaggedAfterCancellation(t *testing.T) {
-	f := newBillingFixture(t)
-	start := billingNow.Add(-time.Hour)
-	at := start.Add(time.Minute)
-	f.deliver("evt_old", "customer.subscription.created", start,
-		subscription(f.workspace, subID, "price_team", "active", start), nil)
-	overlap := subscription("", replacementSub, "price_fund", "active", start)
-	f.deliver("evt_overlap", "customer.subscription.created", start, overlap, issueReplacementPending)
-	f.deliver("evt_canceled", "customer.subscription.deleted", at, subscription("", subID, "price_team", "canceled", start), nil)
-	// A newer event about the same object cannot conceal when Stripe created it.
-	f.deliver("evt_overlap_update", "customer.subscription.updated", at.Add(time.Second), overlap, nil)
-	f.outcome("evt_overlap_update", issueConcurrentSubscription, true)
-	if err := f.intake.retryLinked(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	f.outcome("evt_overlap", issueConcurrentSubscription, true)
-	billingValue(f, subID, `SELECT subscription_id FROM billing_accounts`)
-	f.tier("solo")
-	f.invariants()
-}
-
-func TestStripeReplacementPendingRetryIsBounded(t *testing.T) {
-	f := newBillingFixture(t)
-	start := billingNow.Add(-time.Hour)
-	f.deliver("evt_old", "customer.subscription.created", start,
-		subscription(f.workspace, subID, "price_team", "active", start), nil)
-	f.deliver("evt_pending", "customer.subscription.created", billingNow,
-		subscription("", replacementSub, "price_fund", "active", billingNow), issueReplacementPending)
-	if _, err := f.pool.Exec(t.Context(), `UPDATE billing_events SET replacement_retry_until=clock_timestamp()-interval '1 second',
-		link_retry_at=clock_timestamp() WHERE event_id='evt_pending'`); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.intake.retryLinked(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	f.outcome("evt_pending", issueConcurrentSubscription, true)
-	billingValue(f, subID, `SELECT subscription_id FROM billing_accounts`)
-}
-
-func TestStripeSameDayResubscribeGrantsBothPaidPeriods(t *testing.T) {
-	for _, newInvoiceFirst := range []bool{false, true} {
-		t.Run(fmt.Sprintf("new_invoice_first_%v", newInvoiceFirst), func(t *testing.T) {
-			f := newBillingFixture(t)
-			start := billingNow.Add(-time.Hour)
-			canceled := start.Add(time.Minute)
-			replaced := canceled.Add(time.Second)
-			f.deliver("evt_old", "customer.subscription.created", start,
-				subscription(f.workspace, subID, "price_team", "active", start), nil)
-			oldPayment := func() {
-				f.deliver("evt_old_paid", "invoice.paid", start, paidInvoice("in_old", "", "price_team", start), nil)
-				f.outcome("evt_old_paid", "", true)
-			}
-			if !newInvoiceFirst {
-				oldPayment()
-			}
-			f.deliver("evt_canceled", "customer.subscription.deleted", canceled,
-				subscription("", subID, "price_team", "canceled", start), nil)
-			f.deliver("evt_new", "customer.subscription.created", replaced,
-				subscription("", replacementSub, "price_fund", "active", replaced), nil)
-			f.deliver("evt_new_paid", "invoice.paid", replaced,
-				invoiceForSubscription("in_new", "", replacementSub, "price_fund", replaced), nil)
-			f.outcome("evt_new_paid", "", true)
-			if newInvoiceFirst {
-				oldPayment()
-			}
-			f.deliver("evt_new_duplicate", "invoice.paid", replaced,
-				invoiceForSubscription("in_new_duplicate", "", replacementSub, "price_fund", replaced), nil)
-			f.outcome("evt_new_duplicate", issuePeriodOccupied, true)
-			billingValue(f, 2, `SELECT count(*) FROM billing_grants`)
-			billingValue(f, "rollover", `SELECT bucket_type FROM credit_buckets WHERE granted=2500`)
-			billingValue(f, "included", `SELECT bucket_type FROM credit_buckets WHERE granted=7500`)
-			f.tier("fund")
-		})
-	}
-}
-
-func TestStripeQuantityMustBeOne(t *testing.T) {
-	for _, quantity := range []int{0, 2, -1} {
-		t.Run(fmt.Sprint(quantity), func(t *testing.T) {
-			f := newBillingFixture(t)
-			start := billingNow.Add(-time.Hour)
-			sub := subscription(f.workspace, subID, "price_team", "active", start)
-			subscriptionItem(sub)["quantity"] = quantity
-			f.deliver("evt_quantity_sub", "customer.subscription.created", start, sub, nil)
-			f.outcome("evt_quantity_sub", issueQuantity, true)
-			invoice := paidInvoice("in_quantity", f.workspace, "price_team", start)
-			invoiceLine(invoice)["quantity"] = quantity
-			f.deliver("evt_quantity_invoice", "invoice.paid", start, invoice, nil)
-			f.outcome("evt_quantity_invoice", issueQuantity, true)
-			invoiceLine(invoice)["quantity"] = 1
-			f.deliver("evt_unit_invoice", "invoice.paid", start, invoice, nil)
-			f.outcome("evt_unit_invoice", issueQuantity, true)
-			billingValue(f, 0, `SELECT count(*) FROM billing_grants`)
-			f.tier("solo")
-		})
-	}
-}
-
-func TestStripePaidCustomerBalanceInvoiceGrants(t *testing.T) {
-	f := newBillingFixture(t)
-	start := billingNow.Add(-time.Hour)
-	f.deliver("evt_active", "customer.subscription.created", start,
-		subscription(f.workspace, subID, "price_team", "active", start), nil)
-	invoice := paidInvoice("in_balance", "", "price_team", start)
-	invoice["amount_paid"], invoice["amount_due"] = 0, 0
-	f.deliver("evt_balance", "invoice.paid", start, invoice, nil)
-	f.outcome("evt_balance", "", true)
-	billingValue(f, 1, `SELECT count(*) FROM billing_grants`)
-	f.tier("deal_team")
-}
-
-func TestStripeCreditNotesAreFlagged(t *testing.T) {
-	f := newBillingFixture(t)
-	f.deliver("evt_grant", "invoice.paid", billingNow, paidInvoice("in_note", f.workspace, "price_team", billingNow), nil)
-	for _, action := range []string{"created", "updated", "voided"} {
-		f.deliver("evt_"+action, "credit_note."+action, billingNow, map[string]any{"id": "cn_billing"}, nil)
-		f.outcome("evt_"+action, issueCreditNote, true)
-		billingValue(f, int64(2500), `SELECT balance_remaining FROM credit_buckets`)
-	}
-}
-
 func TestStripePaidPackNeedsCustomerAndPaymentIntent(t *testing.T) {
 	f := newBillingFixture(t)
 	for _, field := range []string{"customer", "payment_intent"} {
@@ -271,12 +41,12 @@ func TestStripePaidPackNeedsCustomerAndPaymentIntent(t *testing.T) {
 	}
 }
 
-func TestStripeDowngradeConcurrentWithResubscription(t *testing.T) {
+func TestStripeSweepConcurrentWithResubscription(t *testing.T) {
 	f := newBillingFixture(t)
-	// Seed an expired entitlement and keep the processor clock before expiry.
+	// Grant the old period before the sweep clock reaches the end of its grace.
 	processor := f.intake.processor.(*stripeProcessor)
 	oldStart := billingNow.Add(-time.Hour)
-	oldEnd := oldStart.AddDate(0, 1, 0)
+	afterGrace := oldStart.AddDate(0, 1, 0).Add(72 * time.Hour)
 	f.deliver("evt_old", "customer.subscription.created", oldStart,
 		subscription(f.workspace, subID, "price_team", "active", oldStart), nil)
 	f.deliver("evt_old_paid", "invoice.paid", oldStart, paidInvoice("in_old", "", "price_team", oldStart), nil)
@@ -284,19 +54,19 @@ func TestStripeDowngradeConcurrentWithResubscription(t *testing.T) {
 		subscription("", subID, "price_team", "canceled", oldStart), nil)
 	f.tier("deal_team")
 
-	processor.now = func() time.Time { return oldEnd }
-	at := oldEnd
+	processor.now = func() time.Time { return afterGrace }
+	at := afterGrace
 	state := billingPayload(t, "evt_new", "customer.subscription.created", at,
-		subscription("", replacementSub, "price_fund", "active", at), nil)
+		subscription("", secondSub, "price_fund", "active", at), nil)
 	payment := billingPayload(t, "evt_new_paid", "invoice.paid", at,
-		invoiceForSubscription("in_new", "", replacementSub, "price_fund", at), nil)
+		invoiceForSubscription("in_new", "", secondSub, "price_fund", at), nil)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	start := make(chan struct{})
 	outcomes := make(chan error, 2)
 	go func() {
 		<-start
-		outcomes <- f.intake.downgradeCanceled(ctx, oldEnd)
+		outcomes <- f.intake.sweepEntitlements(ctx, afterGrace)
 	}()
 	go func() {
 		<-start
@@ -317,28 +87,254 @@ func TestStripeDowngradeConcurrentWithResubscription(t *testing.T) {
 	f.invariants()
 }
 
-func TestStripeInvoiceAndServiceStartCanEqualCancellationSecond(t *testing.T) {
-	f := newBillingFixture(t)
-	at := billingNow.Add(-time.Hour)
-	f.deliver("evt_deleted", "customer.subscription.deleted", at,
-		subscription(f.workspace, subID, "price_team", "canceled", at), nil)
-	f.deliver("evt_paid", "invoice.paid", at, paidInvoice("in_same_second", "", "price_team", at), nil)
-	f.outcome("evt_paid", "", true)
-	billingValue(f, 1, `SELECT count(*) FROM billing_grants`)
-	f.tier("solo")
+func (f *billingFixture) sweep(at time.Time) {
+	f.t.Helper()
+	if err := f.intake.sweepEntitlements(f.t.Context(), at); err != nil {
+		f.t.Fatal(err)
+	}
+	f.invariants()
 }
 
-func TestStripePaidInvoiceCannotEntitleInactiveSubscription(t *testing.T) {
-	for _, state := range []string{"incomplete", "trialing", "past_due", "unpaid", "paused"} {
-		t.Run(state, func(t *testing.T) {
+func TestStripeAbandonedSubscriptionNeverBlocksPaidCheckout(t *testing.T) {
+	for _, abandonedFirst := range []bool{false, true} {
+		t.Run(fmt.Sprint(abandonedFirst), func(t *testing.T) {
 			f := newBillingFixture(t)
 			at := billingNow.Add(-time.Hour)
-			f.deliver("evt_state", "customer.subscription.created", at,
-				subscription(f.workspace, subID, "price_fund", state, at), nil)
-			f.tier("solo")
-			f.deliver("evt_paid", "invoice.paid", at, paidInvoice("in_inactive", "", "price_fund", at), nil)
+			abandoned := func() {
+				f.deliver("evt_incomplete", "customer.subscription.created", at.Add(-time.Minute),
+					subscription(f.workspace, subID, "price_fund", "incomplete", at.Add(-time.Minute)), nil)
+			}
+			if abandonedFirst {
+				abandoned()
+				f.tier("solo")
+			}
+			session := checkout(f.workspace, "subscription", "paid")
+			session["subscription"] = secondSub
+			f.deliver("evt_checkout", "checkout.session.completed", at, session, nil)
+			f.deliver("evt_paid", "invoice.paid", at, invoiceForSubscription("in_second", "", secondSub, "price_team", at), nil)
+			if !abandonedFirst {
+				abandoned()
+			}
+			f.tier("deal_team")
 			billingValue(f, 1, `SELECT count(*) FROM billing_grants`)
+		})
+	}
+}
+
+func TestStripeSameSecondInvoiceAndSubscriptionEvents(t *testing.T) {
+	for _, order := range []string{"PUD", "PDU", "UPD", "UDP", "DUP", "DPU"} {
+		t.Run(order, func(t *testing.T) {
+			f := newBillingFixture(t)
+			at := billingNow.Add(-time.Hour)
+			want := "solo"
+			for _, event := range order {
+				switch event {
+				case 'P':
+					f.deliver("evt_paid", "invoice.paid", at, paidInvoice("in_paid", f.workspace, "price_team", at), nil)
+					want = "deal_team"
+				case 'U':
+					f.deliver("evt_active", "customer.subscription.updated", at,
+						subscription(f.workspace, subID, "price_fund", "active", at), nil)
+				case 'D':
+					f.deliver("evt_delete", "customer.subscription.deleted", at,
+						subscription(f.workspace, subID, "price_team", "canceled", at), nil)
+					f.outcome("evt_delete", issueCancellation, true)
+				}
+				f.tier(want)
+			}
+			billingValue(f, 1, `SELECT count(*) FROM billing_grants`)
+			end := at.AddDate(0, 1, 0)
+			f.sweep(end.Add(72*time.Hour - time.Second))
+			f.tier("deal_team")
+			f.sweep(end.Add(72 * time.Hour))
 			f.tier("solo")
+		})
+	}
+}
+
+func TestStripeRenewalWithSweepAndClockSkew(t *testing.T) {
+	for _, order := range []string{"PU", "UP", "P"} {
+		for _, skew := range []time.Duration{-3 * time.Minute, 3 * time.Minute} {
+			t.Run(fmt.Sprintf("%s/%s", order, skew), func(t *testing.T) {
+				f := newBillingFixture(t)
+				next := billingNow
+				start := next.AddDate(0, -1, 0)
+				f.deliver("evt_initial", "invoice.paid", start, paidInvoice("in_initial", f.workspace, "price_team", start), nil)
+
+				clock := next.Add(skew)
+				f.intake.processor.(*stripeProcessor).now = func() time.Time { return clock }
+				want := "deal_team"
+				f.sweep(clock)
+				f.tier(want)
+				for _, event := range order {
+					switch event {
+					case 'P':
+						f.deliver("evt_renewal", "invoice.paid", next, paidInvoice("in_renewal", "", "price_fund", next), nil)
+						if skew > 0 {
+							want = "fund"
+						}
+					case 'U':
+						f.deliver("evt_renewal_display", "customer.subscription.updated", next,
+							subscription("", subID, "price_fund", "active", next), nil)
+						billingValue(f, true, `SELECT renewal_at=$1 FROM billing_accounts`, next.AddDate(0, 1, 0))
+					}
+					f.tier(want)
+					f.sweep(clock)
+					f.tier(want)
+				}
+				f.sweep(next) // A renewal paid before the service start takes effect here.
+				f.tier("fund")
+				f.sweep(next.Add(72 * time.Hour))
+				f.tier("fund")
+				billingValue(f, int64(10000), `SELECT sum(balance_remaining)::bigint FROM credit_buckets`)
+			})
+		}
+	}
+}
+
+func TestStripeSameDayResubscribeGrantsBothPaidPeriods(t *testing.T) {
+	for _, order := range []string{"OND", "ODN", "NOD", "NDO", "DNO", "DON", "ON", "NO"} {
+		t.Run(order, func(t *testing.T) {
+			f := newBillingFixture(t)
+			at := billingNow.Add(-time.Hour)
+			f.deliver("evt_checkout", "checkout.session.completed", at, checkout(f.workspace, "subscription", "paid"), nil)
+			f.deliver("evt_old_active", "customer.subscription.created", at,
+				subscription("", subID, "price_fund", "active", at), nil)
+			for _, event := range order {
+				switch event {
+				case 'O':
+					f.deliver("evt_old", "invoice.paid", at, paidInvoice("in_old", "", "price_fund", at), nil)
+				case 'N':
+					f.deliver("evt_new", "invoice.paid", at.Add(time.Minute),
+						invoiceForSubscription("in_new", "", secondSub, "price_team", at.Add(time.Minute)), nil)
+				case 'D':
+					f.deliver("evt_deleted", "customer.subscription.deleted", at.Add(time.Minute),
+						subscription("", subID, "price_fund", "canceled", at), nil)
+					f.outcome("evt_deleted", issueCancellation, true)
+				}
+			}
+			billingValue(f, 2, `SELECT count(*) FROM billing_paid_periods`)
+			billingValue(f, 2, `SELECT count(*) FROM billing_grants`)
+			billingValue(f, "rollover", `SELECT bucket_type FROM credit_buckets WHERE granted=7500`)
+			billingValue(f, "included", `SELECT bucket_type FROM credit_buckets WHERE granted=2500`)
+			f.tier("fund")
+			f.sweep(at.AddDate(0, 1, 0).Add(72 * time.Hour))
+			f.tier("deal_team")
+		})
+	}
+}
+
+func TestStripeShiftedStartCannotGrantOverlappingPeriod(t *testing.T) {
+	for _, shift := range []time.Duration{-time.Hour, time.Hour} {
+		t.Run(shift.String(), func(t *testing.T) {
+			f := newBillingFixture(t)
+			at := billingNow.Add(-2 * time.Hour)
+			f.deliver("evt_paid", "invoice.paid", at, paidInvoice("in_original", f.workspace, "price_team", at), nil)
+			f.deliver("evt_shift", "invoice.paid", at.Add(time.Minute),
+				paidInvoice("in_shift", "", "price_fund", at.Add(shift)), nil)
+			f.outcome("evt_shift", issuePeriodOccupied, true)
+			billingValue(f, 1, `SELECT count(*) FROM billing_paid_periods`)
+			billingValue(f, int64(2500), `SELECT balance_remaining FROM credit_buckets`)
+			f.tier("deal_team")
+		})
+	}
+}
+
+func TestStripeQuantityAndCustomerBalanceUsePaidInvoice(t *testing.T) {
+	f := newBillingFixture(t)
+	at := billingNow.Add(-time.Hour)
+	sub := subscription(f.workspace, subID, "price_team", "active", at)
+	subscriptionItem(sub)["quantity"] = 2
+	f.deliver("evt_unsupported_sub", "customer.subscription.updated", at, sub, nil)
+	f.outcome("evt_unsupported_sub", issueQuantity, true)
+	invoice := paidInvoice("in_balance", "", "price_team", at)
+	invoice["amount_paid"], invoice["amount_due"], invoice["starting_balance"] = 0, 0, -1700
+	invoiceLine(invoice)["quantity"] = 2
+	f.deliver("evt_quantity", "invoice.paid", at, invoice, nil)
+	f.outcome("evt_quantity", issueQuantity, true)
+	f.tier("solo")
+	invoiceLine(invoice)["quantity"] = 1
+	f.deliver("evt_balance", "invoice.paid", at, invoice, nil)
+	f.outcome("evt_balance", "", true)
+	billingValue(f, int64(2500), `SELECT balance_remaining FROM credit_buckets`)
+	f.tier("deal_team")
+}
+
+func TestStripeBaseTierCanRiseAbovePaidTier(t *testing.T) {
+	f := newBillingFixture(t)
+	at := billingNow.Add(-time.Hour)
+	f.deliver("evt_paid", "invoice.paid", at, paidInvoice("in_team", f.workspace, "price_team", at), nil)
+	f.tier("deal_team")
+	billingValue(f, "solo", `SELECT base_tier FROM workspaces WHERE id=$1`, f.workspace)
+	if _, err := f.pool.Exec(t.Context(), `UPDATE workspaces SET base_tier='fund' WHERE id=$1`, f.workspace); err != nil {
+		t.Fatal(err)
+	}
+	f.sweep(billingNow)
+	f.tier("fund")
+	f.deliver("evt_lower_paid", "invoice.paid", at, invoiceForSubscription("in_solo", "", secondSub, "price_solo", at), nil)
+	f.tier("fund")
+	billingValue(f, int64(500), `SELECT credits FROM billing_grants WHERE source_id='in_solo'`)
+	f.sweep(at.AddDate(0, 1, 0).Add(72 * time.Hour))
+	f.tier("fund")
+	billingValue(f, "fund", `SELECT base_tier FROM workspaces WHERE id=$1`, f.workspace)
+}
+
+func TestStripeEntitlementSweepDrainsBatches(t *testing.T) {
+	f := newBillingFixture(t)
+	at := billingNow.Add(time.Hour)
+	const beyondBatch = maintenanceBatch + 1
+	for index := range beyondBatch {
+		other := *f
+		if err := f.pool.QueryRow(t.Context(), `INSERT INTO workspaces(name,tier,base_tier)
+			VALUES ('sweep','solo','solo') RETURNING id::text`).Scan(&other.workspace); err != nil {
+			t.Fatal(err)
+		}
+		suffix := fmt.Sprintf("_sweep_%d", index)
+		invoice := invoiceForSubscription("in"+suffix, other.workspace, "sub"+suffix, "price_fund", at)
+		invoice["customer"] = "cus" + suffix
+		other.deliver("evt"+suffix, "invoice.paid", billingNow, invoice, nil)
+	}
+	f.sweep(at.Add(-time.Second))
+	billingValue(f, 0, `SELECT count(*) FROM workspaces WHERE tier='fund'`)
+	f.sweep(at)
+	billingValue(f, beyondBatch, `SELECT count(*) FROM workspaces WHERE tier='fund'`)
+	f.sweep(at.AddDate(0, 1, 0).Add(72 * time.Hour))
+	billingValue(f, 0, `SELECT count(*) FROM workspaces WHERE tier='fund'`)
+}
+
+func TestStripeShuffledDuplicateEventsPreserveCreditsAndTier(t *testing.T) {
+	for _, seed := range []uint64{1, 7, 23, 49, 103, 20261130} {
+		t.Run(fmt.Sprint(seed), func(t *testing.T) {
+			f := newBillingFixture(t)
+			next := billingNow.Add(-time.Hour)
+			first := next.AddDate(0, -1, 0)
+			body := func(id, typ string, at time.Time, object map[string]any) []byte {
+				return billingPayload(t, id, typ, at, object, nil)
+			}
+			events := [][]byte{
+				body("evt_old", "invoice.paid", first, paidInvoice("in_old", "", "price_solo", first)),
+				body("evt_next", "invoice.paid", next, paidInvoice("in_next", "", "price_team", next)),
+				body("evt_second_sub", "invoice.paid", next, invoiceForSubscription("in_second_sub", "", secondSub, "price_fund", next)),
+				body("evt_display", "customer.subscription.updated", next, subscription("", subID, "price_team", "active", next)),
+				body("evt_deleted", "customer.subscription.deleted", next, subscription("", subID, "price_team", "canceled", next)),
+				body("evt_checkout", "checkout.session.completed", first, checkout(f.workspace, "subscription", "paid")),
+				body("evt_pack", "checkout.session.completed", next, checkout(f.workspace, "payment", "paid")),
+			}
+			deliveries := append(events, events...)
+			for _, index := range rand.New(rand.NewPCG(seed, 0)).Perm(len(deliveries)) {
+				if err := f.receive(t.Context(), deliveries[index]); err != nil && err != issueMissingLink {
+					t.Fatal(err)
+				}
+				f.invariants()
+			}
+			if err := f.intake.retryLinked(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			f.sweep(billingNow)
+			billingValue(f, 0, `SELECT count(*) FROM billing_events WHERE processed_at IS NULL`)
+			billingValue(f, 4, `SELECT count(*) FROM billing_grants`)
+			billingValue(f, int64(10625), `SELECT sum(balance_remaining)::bigint FROM credit_buckets`)
+			f.tier("fund")
 		})
 	}
 }
