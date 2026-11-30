@@ -312,8 +312,8 @@ func queryCandidates(ctx context.Context, tx pgx.Tx, p SearchParams, criteria ev
 
 // Use the public legal name for tentative proxy matches. The registry's names
 // array also contains DBPR principals, which are not company name evidence.
-const samePublicName = `e.state = other.state AND other.state ~ '[^[:space:]]'
-	AND lower(btrim(e.legal_name)) = lower(btrim(other.legal_name))`
+const sameLegalName = `lower(btrim(e.legal_name)) = lower(btrim(other.legal_name))`
+const samePublicName = `e.state = other.state AND other.state ~ '[^[:space:]]' AND ` + sameLegalName
 
 func candidateQuery(p SearchParams, criteria evaluate.Criteria, cursor searchCursor, start, end time.Time) (string, []any) {
 	args := []any{p.Sources, p.LicenseTypes, p.City, p.Limit + 1}

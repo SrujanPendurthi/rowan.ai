@@ -9,10 +9,12 @@ import (
 	"fmt"
 	"log/slog"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/time/rate"
 
@@ -44,6 +46,25 @@ const (
 type Candidate struct {
 	Ref, LegalName, State string
 	IDs                   map[string]string
+}
+
+// RegistryID reports whether the candidate supplied an authoritative registry
+// identity. An invalid UUID with present=true is an explicit zero-hit lookup.
+func (c Candidate) RegistryID() (id pgtype.UUID, present bool) {
+	for key, value := range c.IDs {
+		if strings.ToLower(strings.TrimSpace(key)) != "registry_id" {
+			continue
+		}
+		value = strings.ToLower(strings.TrimSpace(value))
+		var parsed pgtype.UUID
+		// pgtype accepts any separator in the four dash positions.
+		if err := parsed.Scan(value); err != nil ||
+			(len(value) == 36 && value != parsed.String()) || (present && id != parsed) {
+			return pgtype.UUID{}, true
+		}
+		id, present = parsed, true
+	}
+	return id, present
 }
 
 // Provider looks up one candidate. An empty slice with nil error is a zero-hit.

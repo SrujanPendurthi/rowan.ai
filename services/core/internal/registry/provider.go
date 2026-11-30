@@ -30,11 +30,44 @@ const selectRows = `SELECT source_system, external_ref, entity, file_name, loade
 	SELECT *, row_number() OVER (PARTITION BY source_system ORDER BY external_ref) AS rn
 	FROM registry_entities WHERE %s) t WHERE rn <= $1 ORDER BY source_system, external_ref`
 
-// Lookup matches by exact ID first; only without an ID hit does it fall back to name (and state).
+// Use the public legal name as conservative name evidence. A DBPR row whose
+// public name is only its licensee's name cannot supply a business-name match.
+const selectRegistryID = `WITH anchor AS (
+	SELECT source_system, external_ref, entity, file_name, loaded_at, state, eval_state, legal_name
+	FROM registry_entities WHERE public_id = $2
+), matches AS (
+	SELECT e.source_system, e.external_ref, e.entity, e.file_name, e.loaded_at,
+		row_number() OVER (PARTITION BY e.source_system ORDER BY e.external_ref) AS rn
+	FROM anchor other JOIN registry_entities e ON ` + sameLegalName + `
+		AND (e.state = other.state OR e.eval_state = other.eval_state)
+		AND e.source_system <> other.source_system
+	WHERE other.state ~ '[^[:space:]]'
+		AND NOT EXISTS (
+			SELECT 1 FROM (VALUES (e.source_system, e.legal_name, e.entity),
+				(other.source_system, other.legal_name, other.entity)) AS names(source_system, legal_name, entity)
+			WHERE names.source_system = 'fl_dbpr'
+				AND COALESCE(names.entity #>> '{facts,DBA}', '') !~ '[^[:space:]]'
+				AND lower(btrim(names.entity #>> '{facts,Principal}')) = lower(btrim(names.legal_name))
+		)
+)
+SELECT source_system, external_ref, entity, file_name, loaded_at FROM (
+	SELECT source_system, external_ref, entity, file_name, loaded_at, 0 AS priority FROM anchor
+	UNION ALL
+	SELECT source_system, external_ref, entity, file_name, loaded_at, 1 FROM matches WHERE rn <= $1
+) t ORDER BY priority, source_system, external_ref`
+
+// Lookup treats a registry ID as authoritative. Otherwise it tries source IDs
+// first, then falls back to name and state when none of those IDs match.
 func (p *Provider) Lookup(ctx context.Context, c enrich.Candidate) ([]resolver.SourceRecordInput, error) {
 	limit := p.MaxPerSource
 	if limit <= 0 {
 		limit = 3
+	}
+	if id, present := c.RegistryID(); present {
+		if !id.Valid {
+			return []resolver.SourceRecordInput{}, nil
+		}
+		return p.query(ctx, selectRegistryID, []any{limit, id})
 	}
 	keys := make([]string, 0, len(c.IDs))
 	ids := map[string]string{}

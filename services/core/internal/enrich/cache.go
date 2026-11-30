@@ -21,8 +21,11 @@ type cacheRow struct {
 	payload []byte
 }
 
-// identity is the provider-independent description of a candidate: normalized name, state, and IDs.
+// identity mirrors lookup precedence so refs for the same registry row share a cache entry.
 func identity(c Candidate) string {
+	if id, present := c.RegistryID(); present {
+		return "registry_id:" + id.String()
+	}
 	ids := make([]string, 0, len(c.IDs))
 	for k, v := range c.IDs {
 		ids = append(ids, strings.ToLower(strings.TrimSpace(k))+"="+strings.ToLower(strings.TrimSpace(v)))

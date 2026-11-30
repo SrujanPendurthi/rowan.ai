@@ -1,6 +1,7 @@
 package enrich
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -304,6 +305,26 @@ func TestCacheKeyedByIdentity(t *testing.T) {
 		t.Fatalf("RunResult = %+v", res)
 	}
 	assertInvariants(t, pool, ws)
+}
+
+func TestRegistryIdentityAndRequestHash(t *testing.T) {
+	a := Candidate{Ref: "r", LegalName: "First LLC", State: "FL",
+		IDs: map[string]string{"registry_id": "11aabbcc-0000-4000-8000-001122334455"}}
+	same := Candidate{Ref: "r", LegalName: "Disagreeing name", State: "TX",
+		IDs: map[string]string{" Registry_ID ": " 11AABBCC-0000-4000-8000-001122334455 ", "uei": "different"}}
+	other := Candidate{Ref: "r", LegalName: a.LegalName, State: a.State,
+		IDs: map[string]string{"registry_id": "22aabbcc-0000-4000-8000-001122334455"}}
+	for _, tc := range []struct {
+		c    Candidate
+		same bool
+	}{{same, true}, {other, false}} {
+		if (cacheKey("ws", a) == cacheKey("ws", tc.c)) != tc.same {
+			t.Fatalf("cache identity for %+v: want match=%v", tc.c, tc.same)
+		}
+		if bytes.Equal(requestHash("box", []Candidate{a}), requestHash("box", []Candidate{tc.c})) != tc.same {
+			t.Fatalf("request hash for %+v: want match=%v", tc.c, tc.same)
+		}
+	}
 }
 
 func TestAbandonedRunFinalizedOnRetry(t *testing.T) {

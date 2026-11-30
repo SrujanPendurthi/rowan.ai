@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,6 +16,7 @@ import (
 	"rowan.ai/rowan/services/core/internal/evaluate"
 	"rowan.ai/rowan/services/core/internal/ledger"
 	"rowan.ai/rowan/services/core/internal/quality"
+	"rowan.ai/rowan/services/core/internal/resolver"
 	"rowan.ai/rowan/services/core/internal/testdb"
 )
 
@@ -131,6 +134,74 @@ func TestLookupZeroHit(t *testing.T) {
 		if err != nil || len(recs) != 0 {
 			t.Fatalf("recs=%v err=%v", recs, err)
 		}
+	}
+}
+
+func TestLookupByRegistryID(t *testing.T) {
+	pool := providerPool(t)
+	ctx := t.Context()
+	load := func(source string, rows ...Entity) {
+		t.Helper()
+		meta := LoadMeta{SourceSystem: source, FileName: "test", LoadedAt: providerNow}
+		if _, err := Load(ctx, pool, meta, sliceNext(rows), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	record := func(source, ref, name, state string) Entity {
+		return Entity{SourceSystem: source, ExternalRef: ref, Facts: resolver.RecordFacts{LegalName: name, State: state}}
+	}
+	load("fl_dbpr",
+		record("fl_dbpr", "A-WRONG-STATE", "ACME HVAC LLC", "TX"),
+		record("fl_dbpr", "A-BLANK-STATE", "ACME HVAC LLC", ""),
+		record("fl_dbpr", "Z-LOWER-STATE", "acme hvac llc", "fl"),
+		record("fl_dbpr", "BLANK", "Unknown State LLC", "\t "),
+	)
+	load("sam",
+		record("sam", "Z-SAME-SOURCE", "ACME HVAC LLC", "FL"),
+		record("sam", "PRINCIPAL", "JOHN SMITH", "FL"),
+		record("sam", "LICENSEE", "SMITH JANE M", "FL"),
+		record("sam", "BLANK", "Unknown State LLC", "\t "),
+	)
+	publicID := func(source, ref string) string {
+		t.Helper()
+		var id string
+		if err := pool.QueryRow(ctx, `SELECT public_id::text FROM registry_entities
+			WHERE source_system=$1 AND external_ref=$2`, source, ref).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	p := &Provider{Pool: pool, MaxPerSource: 1}
+	for _, tc := range []struct {
+		label string
+		id    string
+		want  []string
+	}{
+		{"anchor before capped matches", strings.ToUpper(publicID("sam", "ABCDEF123456")),
+			[]string{"sam/ABCDEF123456", "fl_dbpr/CGC1520001", "fl_sunbiz/P26000012345"}},
+		{"anchor retained even when ordered later in its source", publicID("fl_dbpr", "Z-LOWER-STATE"),
+			[]string{"fl_dbpr/Z-LOWER-STATE", "fl_sunbiz/P26000012345", "sam/ABCDEF123456"}},
+		{"principal alias is not business-name evidence", publicID("sam", "PRINCIPAL"), []string{"sam/PRINCIPAL"}},
+		{"public licensee fallback cannot expand", publicID("fl_dbpr", "ER13005678"), []string{"fl_dbpr/ER13005678"}},
+		{"public licensee fallback cannot join", publicID("sam", "LICENSEE"), []string{"sam/LICENSEE"}},
+		{"blank states cannot join", publicID("fl_dbpr", "BLANK"), []string{"fl_dbpr/BLANK"}},
+		{"unknown UUID", "00000000-0000-0000-0000-000000000000", nil},
+		{"malformed UUID", "garbage", nil},
+		{"empty UUID", "", nil},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			recs, err := p.Lookup(ctx, enrich.Candidate{
+				Ref: "c", LegalName: "BAY BUILDERS LLC", State: "TX",
+				IDs: map[string]string{"registry_id": tc.id, "license:fl": "CBC1260002"},
+			})
+			var got []string
+			for _, r := range recs {
+				got = append(got, r.SourceSystem+"/"+r.ExternalRef)
+			}
+			if err != nil || !slices.Equal(got, tc.want) {
+				t.Fatalf("records=%v, want %v, err=%v", got, tc.want, err)
+			}
+		})
 	}
 }
 
