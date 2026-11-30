@@ -32,6 +32,10 @@ func TestStripeClientConfig(t *testing.T) {
 	if err != nil || client.base != "https://api.stripe.com" || client.returnURL != "https://rowan.example/settings/billing" {
 		t.Fatal("default Stripe host or configured return origin is incorrect")
 	}
+	transport := client.http.Transport.(*http.Transport)
+	if transport.Proxy != nil || (transport.TLSClientConfig != nil && transport.TLSClientConfig.InsecureSkipVerify) {
+		t.Fatal("Stripe client allows environment proxies or disables TLS verification")
+	}
 }
 
 func TestStripeClientRejectsUnsafeResponses(t *testing.T) {
@@ -66,7 +70,11 @@ func TestStripeClientRejectsUnsafeResponses(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, err := client.createCheckout(t.Context(), "workspace", "cus_fake", "caller", "price_fake", false)
+			session, err := client.createCheckout(t.Context(), "workspace", "cus_fake", "caller", "price_fake", false)
+			var got string
+			if err == nil {
+				got, err = client.sessionURL(session.URL, "checkout.stripe.com")
+			}
 			if got != "" || !errors.Is(err, ErrStripeUnavailable) || err.Error() != "Stripe request failed" {
 				t.Fatalf("result %q or error %v revealed unsafe provider data", got, err)
 			}

@@ -8,16 +8,22 @@ import { ErrorPanel } from '../ui/ErrorPanel.tsx';
 const tierNames = { solo: 'Solo', deal_team: 'Deal Team', fund: 'Fund' };
 const pollInterval = 3000;
 const pollAttempts = 8;
+const redirectFallbackDelay = 5000;
+
+function invalidRedirect() {
+  return new ApiError(502, 'billing_redirect_invalid', 'Stripe returned an invalid redirect URL.');
+}
 
 export function safeBillingRedirect(raw: string, portal: boolean): string {
+  if (!URL.canParse(raw)) throw invalidRedirect();
   const url = new URL(raw);
   const expected = portal ? 'https://billing.stripe.com' : 'https://checkout.stripe.com';
   const fake: string | undefined = import.meta.env.DEV ? import.meta.env.VITE_ROWAN_STRIPE_API_BASE_URL : undefined;
-  const local = Boolean(fake && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) &&
+  const local = Boolean(fake && URL.canParse(fake) && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) &&
     (url.protocol === 'http:' || url.protocol === 'https:') && url.origin === new URL(fake).origin);
   if (url.username || url.password || raw.includes('\\') ||
     ((url.protocol !== 'https:' || url.origin !== expected) && !local)) {
-    throw new ApiError(502, 'billing_redirect_invalid', 'Stripe returned an invalid redirect URL.');
+    throw invalidRedirect();
   }
   return url.href;
 }
@@ -56,6 +62,10 @@ export function BillingPage() {
       } catch (err) {
         if (controller.signal.aborted) return;
         setError(err);
+        if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
+          setPollDone(true);
+          return;
+        }
       }
       if (session && attempt < pollAttempts) timer = setTimeout(() => void load(attempt + 1), pollInterval);
       else setPollDone(true);
@@ -80,7 +90,20 @@ export function BillingPage() {
     return () => { request.abort(); window.removeEventListener('rowan:credits', load); };
   }, []);
 
-  useEffect(() => () => redirect.current?.abort(), []);
+  useEffect(() => {
+    const restore = (event: PageTransitionEvent) => {
+      if (!event.persisted) return;
+      redirect.current?.abort();
+      redirect.current = null;
+      setBusy(false);
+    };
+    window.addEventListener('pageshow', restore);
+    return () => {
+      redirect.current?.abort();
+      redirect.current = null;
+      window.removeEventListener('pageshow', restore);
+    };
+  }, []);
 
   async function start(priceID?: string) {
     if (redirect.current) return;
@@ -89,6 +112,11 @@ export function BillingPage() {
     setBusy(true);
     setActionError(undefined);
     const action = priceID ?? 'portal';
+    const reset = () => {
+      if (redirect.current !== controller) return;
+      redirect.current = null;
+      setBusy(false);
+    };
     try {
       const key = keys.current.get(action) ?? crypto.randomUUID();
       keys.current.set(action, key);
@@ -99,14 +127,24 @@ export function BillingPage() {
         signal: controller.signal,
         referrerPolicy: 'no-referrer',
       });
-      window.location.assign(safeBillingRedirect(response.url, !priceID));
+      controller.signal.throwIfAborted();
       keys.current.delete(action);
+      const url = safeBillingRedirect(response.url, !priceID);
+      if (window.navigation?.navigate) {
+        // A canceled navigation rejects. The page can start another checkout.
+        const { committed, finished } = window.navigation.navigate(url);
+        await Promise.all([committed, finished]);
+      } else {
+        window.location.assign(url);
+        // Older browsers do not signal cancellation to location.assign callers.
+        const timer = window.setTimeout(reset, redirectFallbackDelay);
+        controller.signal.addEventListener('abort', () => window.clearTimeout(timer), { once: true });
+      }
     } catch (err) {
       if (controller.signal.aborted) return;
       if (!shouldKeepIdempotencyKey(err)) keys.current.delete(action);
-      setActionError(err);
-      setBusy(false);
-      redirect.current = null;
+      if (!(err instanceof DOMException && err.name === 'AbortError')) setActionError(err);
+      reset();
     }
   }
 

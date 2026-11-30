@@ -51,10 +51,13 @@ func NewClient(secret, webOrigin, apiBase string) (*Client, error) {
 		apiBase = base.Scheme + "://" + base.Host
 		fakeOrigin = apiBase
 	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
 	return &Client{
 		secret: secret, base: apiBase, fakeOrigin: fakeOrigin,
 		returnURL: origin.Scheme + "://" + origin.Host + "/settings/billing",
 		http: &http.Client{
+			Transport:     transport,
 			Timeout:       stripeTimeout,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
@@ -82,7 +85,7 @@ func stripeKey(operation, workspace, key string) string {
 // https://docs.stripe.com/api/customers/create
 func (c *Client) createCustomer(ctx context.Context, workspace, key string) (string, error) {
 	form := url.Values{"metadata[rowan_workspace_id]": {workspace}}
-	obj, err := c.post(ctx, "/v1/customers", key, form)
+	obj, _, err := c.request(ctx, http.MethodPost, "/v1/customers", key, form)
 	if err != nil || !validStripeID(obj.ID, "cus_") {
 		return "", ErrStripeUnavailable
 	}
@@ -92,7 +95,7 @@ func (c *Client) createCustomer(ctx context.Context, workspace, key string) (str
 // https://docs.stripe.com/api/checkout/sessions/create
 // https://docs.stripe.com/metadata#copy-metadata-to-another-object
 // https://docs.stripe.com/payments/existing-customers?platform=web&ui=stripe-hosted
-func (c *Client) createCheckout(ctx context.Context, workspace, customer, key, priceID string, subscription bool) (string, error) {
+func (c *Client) createCheckout(ctx context.Context, workspace, customer, key, priceID string, subscription bool) (stripeResponse, error) {
 	form := url.Values{
 		"customer":                     {customer},
 		"line_items[0][price]":         {priceID},
@@ -108,22 +111,61 @@ func (c *Client) createCheckout(ctx context.Context, workspace, customer, key, p
 		form.Set("subscription_data[metadata][rowan_workspace_id]", workspace)
 		form.Set("subscription_data[metadata][rowan_price_id]", priceID)
 	}
-	return c.sessionURL(ctx, "/v1/checkout/sessions", "checkout.stripe.com", stripeKey("checkout", workspace, key), form)
+	session, _, err := c.request(ctx, http.MethodPost, "/v1/checkout/sessions", key, form)
+	if err != nil || (subscription && !validStripeID(session.ID, "cs_")) {
+		return stripeResponse{}, ErrStripeUnavailable
+	}
+	return session, nil
+}
+
+// https://docs.stripe.com/api/checkout/sessions/retrieve
+func (c *Client) retrieveCheckout(ctx context.Context, id string) (stripeResponse, error) {
+	if !validStripeID(id, "cs_") {
+		return stripeResponse{}, ErrStripeUnavailable
+	}
+	session, _, err := c.request(ctx, http.MethodGet, "/v1/checkout/sessions/"+id, "", nil)
+	if err != nil || session.ID != id {
+		return stripeResponse{}, ErrStripeUnavailable
+	}
+	switch session.Status {
+	case "open", "expired", "complete":
+		return session, nil
+	default:
+		return stripeResponse{}, ErrStripeUnavailable
+	}
+}
+
+// Stripe rejects expiration for sessions that are no longer open. Look up the
+// actual status before treating the rejection as safe to proceed.
+// https://docs.stripe.com/api/checkout/sessions/expire
+func (c *Client) expireCheckout(ctx context.Context, id string) (stripeResponse, error) {
+	if !validStripeID(id, "cs_") {
+		return stripeResponse{}, ErrStripeUnavailable
+	}
+	path := "/v1/checkout/sessions/" + id + "/expire"
+	session, status, err := c.request(ctx, http.MethodPost, path, stripeKey("expire-checkout", id, ""), nil)
+	if err != nil && status == http.StatusBadRequest {
+		session, err = c.retrieveCheckout(ctx, id)
+	}
+	if err != nil || session.ID != id || (session.Status != "expired" && session.Status != "complete") {
+		return stripeResponse{}, ErrStripeUnavailable
+	}
+	return session, nil
 }
 
 // https://docs.stripe.com/api/customer_portal/sessions/create
 func (c *Client) createPortal(ctx context.Context, workspace, customer, key string) (string, error) {
-	return c.sessionURL(ctx, "/v1/billing_portal/sessions", "billing.stripe.com", stripeKey("portal", workspace, key),
+	obj, _, err := c.request(ctx, http.MethodPost, "/v1/billing_portal/sessions", stripeKey("portal", workspace, key),
 		url.Values{"customer": {customer}, "return_url": {c.returnURL}})
-}
-
-func (c *Client) sessionURL(ctx context.Context, path, host, key string, form url.Values) (string, error) {
-	obj, err := c.post(ctx, path, key, form)
 	if err != nil {
 		return "", err
 	}
-	u, err := url.Parse(obj.URL)
-	if err != nil || u.User != nil || strings.Contains(obj.URL, "\\") {
+	return c.sessionURL(obj.URL, "billing.stripe.com")
+}
+
+func (c *Client) sessionURL(raw, host string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil || u.User != nil || strings.Contains(raw, "\\") {
 		return "", ErrStripeUnavailable
 	}
 	origin := u.Scheme + "://" + u.Host
@@ -134,32 +176,40 @@ func (c *Client) sessionURL(ctx context.Context, path, host, key string, form ur
 }
 
 type stripeResponse struct {
-	ID       string `json:"id"`
-	URL      string `json:"url"`
-	Livemode bool   `json:"livemode"`
+	ID           string `json:"id"`
+	URL          string `json:"url"`
+	Status       string `json:"status"`
+	Subscription string `json:"subscription"`
+	Livemode     bool   `json:"livemode"`
 }
 
-func (c *Client) post(ctx context.Context, path, key string, form url.Values) (stripeResponse, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+path, strings.NewReader(form.Encode()))
+func (c *Client) request(ctx context.Context, method, path, key string, form url.Values) (stripeResponse, int, error) {
+	var body io.Reader
+	if method == http.MethodPost {
+		body = strings.NewReader(form.Encode())
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.base+path, body)
 	if err != nil {
-		return stripeResponse{}, ErrStripeUnavailable
+		return stripeResponse{}, 0, ErrStripeUnavailable
 	}
 	req.SetBasicAuth(c.secret, "")
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Idempotency-Key", key)
 	req.Header.Set("Stripe-Version", stripeVersion)
+	if method == http.MethodPost {
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Idempotency-Key", key)
+	}
 	res, err := c.http.Do(req)
 	if err != nil {
-		return stripeResponse{}, ErrStripeUnavailable
+		return stripeResponse{}, 0, ErrStripeUnavailable
 	}
 	defer res.Body.Close()
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return stripeResponse{}, ErrStripeUnavailable
+		return stripeResponse{}, res.StatusCode, ErrStripeUnavailable
 	}
-	body, err := io.ReadAll(io.LimitReader(res.Body, stripeResponseLimit+1))
+	data, err := io.ReadAll(io.LimitReader(res.Body, stripeResponseLimit+1))
 	var result stripeResponse
-	if err != nil || len(body) > stripeResponseLimit || json.Unmarshal(body, &result) != nil || result.Livemode {
-		return stripeResponse{}, ErrStripeUnavailable
+	if err != nil || len(data) > stripeResponseLimit || json.Unmarshal(data, &result) != nil || result.Livemode {
+		return stripeResponse{}, res.StatusCode, ErrStripeUnavailable
 	}
-	return result, nil
+	return result, res.StatusCode, nil
 }

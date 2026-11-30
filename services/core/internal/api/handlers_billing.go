@@ -120,10 +120,13 @@ func (s *server) billingCheckout(c *call) (response, error) {
 	if c.decode(&body) != nil || body == nil || body.PriceID == "" {
 		return response{}, badRequest("expected an object with price_id")
 	}
-	ctx, cancel := context.WithTimeout(c.ctx(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(c.ctx(), 25*time.Second)
 	defer cancel()
 	url, err := s.BillingClient.Checkout(ctx, s.Pool, s.BillingConfig, c.key.WorkspaceID,
-		c.r.Header.Get("Idempotency-Key"), body.PriceID)
+		c.r.Header.Get("Idempotency-Key"), body.PriceID, s.Now)
+	if errors.Is(err, billing.ErrCustomerMismatch) {
+		slog.Error("billing customer link conflict", "workspace_id", c.key.WorkspaceID)
+	}
 	return billingSessionResponse(url, err)
 }
 
@@ -148,11 +151,23 @@ func billingSessionResponse(url string, err error) (response, error) {
 		resp := errorResponse(409, "billing_subscription_exists", "Manage the existing subscription in the billing portal.", nil)
 		resp.transient = true
 		return resp, nil
+	case errors.Is(err, billing.ErrCheckoutInProgress):
+		resp := errorResponse(409, "request_in_progress", "Another subscription checkout is in progress. Please retry.", nil)
+		resp.transient = true
+		return resp, nil
+	case errors.Is(err, billing.ErrCheckoutCompleted):
+		resp := errorResponse(409, "billing_checkout_completed", "The previous subscription checkout completed. Manage billing in the portal.", nil)
+		resp.transient = true
+		return resp, nil
+	case errors.Is(err, billing.ErrCheckoutExpired):
+		return errorResponse(409, "billing_checkout_expired", "The subscription checkout expired. Start a new checkout.", nil), nil
+	case errors.Is(err, billing.ErrCheckoutRecovery):
+		return errorResponse(503, "billing_checkout_needs_review", "Subscription checkout needs operator review.", nil), nil
 	case errors.Is(err, billing.ErrNoCustomer):
 		resp := errorResponse(409, "billing_customer_missing", "Start a checkout before opening the billing portal.", nil)
 		resp.transient = true
 		return resp, nil
-	case errors.Is(err, billing.ErrCustomerRecovery):
+	case errors.Is(err, billing.ErrCustomerRecovery), errors.Is(err, billing.ErrCustomerMismatch):
 		return errorResponse(503, "billing_customer_needs_review", "Billing setup needs operator review.", nil), nil
 	case errors.Is(err, billing.ErrStripeUnavailable):
 		return errorResponse(502, "billing_provider_unavailable", "Stripe request failed. Please retry.", nil), nil

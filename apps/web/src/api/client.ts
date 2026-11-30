@@ -26,9 +26,9 @@ let unauthorized = () => {};
 let authEpoch = 0;
 export function setUnauthorizedHandler(fn:()=>void):void { unauthorized=fn; }
 export function advanceAuthEpoch(): void { authEpoch++; }
-function unexpected(error: unknown): never {
+function unexpected(error: unknown, status = 0): never {
   console.error(error);
-  throw new ApiError(0,'unexpected_response','Unexpected response from the server.');
+  throw new ApiError(status,'unexpected_response','Unexpected response from the server.');
 }
 export function readResponseText(response: Response): Promise<string> {
   return response.text().catch(unexpected);
@@ -57,11 +57,11 @@ export async function apiRaw(path: string, opts: Options = {}): Promise<Response
     let body: unknown;
     try { body=await response.json(); } catch(error) {
       opts.signal?.throwIfAborted();
-      return unexpected(error);
+      return unexpected(error, response.status);
     }
     opts.signal?.throwIfAborted();
     const parsed=ErrorBodySchema.safeParse(body);
-    if (!parsed.success) return unexpected(parsed.error);
+    if (!parsed.success) return unexpected(parsed.error, response.status);
     throw new ApiError(response.status,parsed.data.error.code,parsed.data.error.message);
   }
   return response;

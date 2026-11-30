@@ -8,7 +8,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"rowan.ai/rowan/services/core/internal/db"
 	"rowan.ai/rowan/services/core/internal/ledger"
 )
 
@@ -18,6 +17,7 @@ var (
 	ErrLiveSubscription = errors.New("workspace already has a live subscription")
 	ErrNoCustomer       = errors.New("workspace has no billing customer")
 	ErrCustomerRecovery = errors.New("billing customer must be reconciled before retrying")
+	ErrCustomerMismatch = errors.New("Stripe customer differs from saved billing customer")
 )
 
 type Overview struct {
@@ -77,30 +77,27 @@ func liveSubscription(status string) bool {
 	}
 }
 
-func (c *Client) Checkout(ctx context.Context, pool *pgxpool.Pool, cfg ProcessorConfig, workspace, key, priceID string) (string, error) {
+func (c *Client) Checkout(ctx context.Context, pool *pgxpool.Pool, cfg ProcessorConfig, workspace, key, priceID string, now func() time.Time) (string, error) {
 	price, ok := cfg.prices[priceID]
 	if !ok {
 		return "", ErrUnknownPrice
 	}
-	customer, status, err := account(ctx, pool, workspace)
+	if price.tier != "" {
+		return c.subscriptionCheckout(ctx, pool, workspace, key, priceID, now)
+	}
+	customer, err := c.checkoutCustomer(ctx, pool, workspace, key)
 	if err != nil {
 		return "", err
 	}
-	isSubscription := price.tier != ""
-	if customer == "" {
-		customer, status, err = c.ensureCustomer(ctx, pool, workspace, key)
-		if err != nil {
-			return "", err
-		}
+	session, err := c.createCheckout(ctx, workspace, customer, stripeKey("checkout", workspace, key), priceID, false)
+	if err != nil {
+		return "", err
 	}
-	if isSubscription && liveSubscription(status) {
-		return "", ErrLiveSubscription
-	}
-	return c.createCheckout(ctx, workspace, customer, key, priceID, isSubscription)
+	return c.sessionURL(session.URL, "checkout.stripe.com")
 }
 
 func (c *Client) Portal(ctx context.Context, pool *pgxpool.Pool, workspace, key string) (string, error) {
-	customer, _, err := account(ctx, pool, workspace)
+	customer, err := accountCustomer(ctx, pool, workspace)
 	if err != nil {
 		return "", err
 	}
@@ -110,54 +107,55 @@ func (c *Client) Portal(ctx context.Context, pool *pgxpool.Pool, workspace, key 
 	return c.createPortal(ctx, workspace, customer, key)
 }
 
-type accountReader interface {
-	QueryRow(context.Context, string, ...any) pgx.Row
-}
-
-func account(ctx context.Context, q accountReader, workspace string) (customer, status string, err error) {
-	err = q.QueryRow(ctx, `SELECT customer_id, COALESCE(status,'') FROM billing_accounts WHERE workspace_id=$1`,
-		workspace).Scan(&customer, &status)
+func accountCustomer(ctx context.Context, pool *pgxpool.Pool, workspace string) (customer string, err error) {
+	err = pool.QueryRow(ctx, `SELECT customer_id FROM billing_accounts WHERE workspace_id=$1`, workspace).Scan(&customer)
 	if errors.Is(err, pgx.ErrNoRows) {
 		err = nil
 	}
 	return
 }
 
-func (c *Client) ensureCustomer(ctx context.Context, pool *pgxpool.Pool, workspace, callerKey string) (customer, status string, err error) {
-	// Commit the first caller's derived key before making a remote request.
-	// Any later caller must reuse it if the original result is unknown.
+func (c *Client) checkoutCustomer(ctx context.Context, pool *pgxpool.Pool, workspace, callerKey string) (string, error) {
+	customer, err := accountCustomer(ctx, pool, workspace)
+	if err != nil || customer != "" {
+		return customer, err
+	}
+	// Commit the first caller's derived key before the remote request. Later
+	// callers reuse it if the original result is unknown.
 	if _, err := pool.Exec(ctx, `INSERT INTO billing_customer_requests(workspace_id,stripe_key) VALUES ($1,$2)
 		ON CONFLICT DO NOTHING`, workspace, stripeKey("customer", workspace, callerKey)); err != nil {
-		return "", "", err
+		return "", err
 	}
-	err = db.InTx(ctx, pool, func(tx pgx.Tx) error {
-		// Use the same workspace lock as webhook linkage across core instances.
-		var locked string
-		if err := tx.QueryRow(ctx, `SELECT id::text FROM workspaces WHERE id=$1 FOR NO KEY UPDATE`, workspace).Scan(&locked); err != nil {
-			return err
-		}
-		customer, status, err = account(ctx, tx, workspace)
-		if err != nil || customer != "" {
-			return err
-		}
-		var providerKey string
-		var expired bool
-		if err := tx.QueryRow(ctx, `SELECT stripe_key, created_at < clock_timestamp()-interval '23 hours'
-			FROM billing_customer_requests WHERE workspace_id=$1`, workspace).Scan(&providerKey, &expired); err != nil {
-			return err
-		}
-		// Stripe can prune a key after 24 hours. An unresolved attempt needs
-		// manual reconciliation before Rowan risks creating another customer.
-		// https://docs.stripe.com/api/idempotent_requests
-		if expired {
-			return ErrCustomerRecovery
-		}
-		customer, err = c.createCustomer(ctx, workspace, providerKey)
-		if err != nil {
-			return err
-		}
-		_, err = tx.Exec(ctx, `INSERT INTO billing_accounts(workspace_id,customer_id) VALUES ($1,$2)`, workspace, customer)
-		return err
-	})
-	return customer, status, err
+	var providerKey string
+	var expired bool
+	if err := pool.QueryRow(ctx, `SELECT stripe_key, created_at < clock_timestamp()-interval '23 hours'
+		FROM billing_customer_requests WHERE workspace_id=$1`, workspace).Scan(&providerKey, &expired); err != nil {
+		return "", err
+	}
+	customer, err = accountCustomer(ctx, pool, workspace)
+	if err != nil || customer != "" {
+		return customer, err
+	}
+	// Stripe can prune keys after 24 hours. Reconcile an unresolved attempt
+	// before Rowan risks creating another customer.
+	// https://docs.stripe.com/api/idempotent_requests
+	if expired {
+		return "", ErrCustomerRecovery
+	}
+	customer, err = c.createCustomer(ctx, workspace, providerKey)
+	if err != nil {
+		return "", err
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO billing_accounts(workspace_id,customer_id) VALUES ($1,$2)
+		ON CONFLICT DO NOTHING`, workspace, customer); err != nil {
+		return "", err
+	}
+	stored, err := accountCustomer(ctx, pool, workspace)
+	if err != nil {
+		return "", err
+	}
+	if stored != customer {
+		return "", ErrCustomerMismatch
+	}
+	return stored, nil
 }
