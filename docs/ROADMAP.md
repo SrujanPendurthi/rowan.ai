@@ -156,6 +156,7 @@ From PRD §2: outbound email, SMS and call sequencing; CRM reply tracking; CIM a
 | Hosting provider and monthly budget | Stage 3 |
 | Email provider and sending domain | Stage 3 |
 | Retention period for restricted SAM records and old sessions | Stage 3 |
+| How restricted SAM data is removed from workspaces, past exports and backups (`rowanctl retention restricted-sam` only reports today) | Stage 3 |
 | Pilot users, and pilot targets | Stage 4 |
 | Exact prices per tier, and Stripe account owner | Stage 5 |
 | Commercial vendor, and whether to buy Florida UCC data | Stage 6 |
