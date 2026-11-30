@@ -1,6 +1,6 @@
 import { expect, test, vi } from 'vitest';
 import { z } from 'zod';
-import { api, setUnauthorizedHandler } from '../src/api/client.ts';
+import { ApiError, api, setUnauthorizedHandler, shouldKeepIdempotencyKey } from '../src/api/client.ts';
 test('success parses; idempotency and JSON headers reach fetch', async () => {
   const fetcher = vi.fn().mockResolvedValue(Response.json({value:1,extra:true}));
   vi.stubGlobal('fetch', fetcher);
@@ -34,4 +34,8 @@ test('initial me 401 does not call expiry handler',async()=>{
  const handler=vi.fn();setUnauthorizedHandler(handler);
  vi.stubGlobal('fetch',vi.fn().mockResolvedValue(Response.json({error:{code:'unauthorized',message:'authentication required'}},{status:401})));
  await expect(api('/me',z.string())).rejects.toThrow();expect(handler).not.toHaveBeenCalled();
+});
+
+test('a 401 leaves the key available for replay', () => {
+  expect(shouldKeepIdempotencyKey(new ApiError(401, 'unauthorized', 'Authentication required'))).toBe(true);
 });

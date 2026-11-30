@@ -9,7 +9,8 @@ export function LoginPage() {
   const {refresh}=useAuth();const navigate=useNavigate();const [params]=useSearchParams();
   return <main><h1>Log in</h1>{params.has('expired') && <p role="status">Your session expired</p>}
     <form onSubmit={async e=>{e.preventDefault();if(busy)return;setBusy(true);try{
-      await login(email,password);await refresh();
+      await login(email,password);
+      if (!(await refresh())) return;
       const next=params.get('next');let target='/buy-boxes';
       try {
         const u=new URL(next??'/buy-boxes',window.location.origin);

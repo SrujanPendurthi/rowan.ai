@@ -7,13 +7,18 @@ export class ApiError extends Error {
     super(message); this.status=status; this.code=code;
   }
 }
-export function shouldKeepIdempotencyKey(error: unknown): boolean {
+export function isIdempotencyOutcomeUnknown(error: unknown): boolean {
   return error instanceof ApiError && (
     error.code === 'network_error' ||
     error.code === 'unexpected_response' ||
     error.status >= 500 ||
     (error.status === 409 && error.code === 'request_in_progress')
   );
+}
+export function shouldKeepIdempotencyKey(error: unknown): boolean {
+  // Authentication and rate limits can reject a replay before the key is looked up.
+  return isIdempotencyOutcomeUnknown(error) ||
+    (error instanceof ApiError && (error.status === 401 || error.status === 429));
 }
 type Options = {method?:string; body?:unknown; idempotencyKey?:string; signal?:AbortSignal};
 let unauthorized = () => {};

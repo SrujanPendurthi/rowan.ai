@@ -35,6 +35,30 @@ test('review retries a 502 with the same key and clears the key on a different 4
  expect(keys[2]).not.toBe(keys[1]);
 });
 
+test('review retries a 502 followed by a 429 with the original key and body', async () => {
+ const responses = [
+  apiError(502, 'core_unavailable', 'Core unavailable'),
+  apiError(429, 'rate_limited', 'Too many requests'),
+  json({candidate_id: id, status: 'merged'}),
+ ];
+ const calls = fakeApi({...sessionRoutes, 'GET /api/v1/review-queue': () => json({candidates: [candidate]}),
+  ['POST /api/v1/review-queue/' + id + '/resolve']: () => responses.shift()!,
+ });
+ renderApp('/review');
+ await screen.findByText('ref1');
+ for (const message of ['Core unavailable', 'Too many requests']) {
+  fireEvent.click(screen.getByRole('button', {name: 'Merge'}));
+  await screen.findByText(message);
+ }
+ fireEvent.click(screen.getByRole('button', {name: 'Merge'}));
+ await screen.findByText('Nothing to review.');
+ const posts = calls.filter(c => c.method === 'POST');
+ const key = posts[0]!.headers.get('Idempotency-Key');
+ expect(key).toBeTruthy();
+ expect(posts.map(c => c.headers.get('Idempotency-Key'))).toEqual([key, key, key]);
+ expect(await Promise.all(posts.map(c => c.json()))).toEqual(Array(3).fill({action: 'merge'}));
+});
+
 test('a pending review key survives working on another item and is scoped to its action', async () => {
  const second = '00000000-0000-4000-8000-000000000011';
  const calls = fakeApi({...sessionRoutes,

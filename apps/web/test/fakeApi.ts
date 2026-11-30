@@ -3,14 +3,30 @@ import { render } from '@testing-library/react';
 import { createElement } from 'react';
 import { MemoryRouter } from 'react-router';
 import { App } from '../src/App.tsx';
-export function fakeApi(routes: Record<string, (req: Request) => Response | Promise<Response>>) {
+export function fakeApi(
+  routes: Record<string, (req: Request) => Response | Promise<Response>>,
+  {ignoreAbort = false} = {},
+) {
   const calls: Request[] = [];
   vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
     const req = new Request(new URL(String(input), 'http://localhost'), init);
     calls.push(req);
     const handler = routes[req.method + ' ' + new URL(req.url).pathname];
     if (!handler) throw new Error('Unhandled request: ' + req.method + ' ' + req.url);
-    return handler(req);
+    const signal = init?.signal;
+    if (!signal || ignoreAbort) return handler(req);
+    signal.throwIfAborted();
+    let rejectOnAbort: () => void = () => {};
+    const aborted = new Promise<never>((_resolve, reject) => {
+      rejectOnAbort = () => reject(signal.reason);
+      signal.addEventListener('abort', rejectOnAbort, {once: true});
+    });
+    try {
+      const response = Promise.resolve().then(() => handler(req));
+      return await Promise.race([aborted, response]);
+    } finally {
+      signal.removeEventListener('abort', rejectOnAbort);
+    }
   }));
   return calls;
 }

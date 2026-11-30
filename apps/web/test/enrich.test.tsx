@@ -6,11 +6,11 @@ import {fakeApi,renderApp,json,apiError,sessionRoutes} from './fakeApi.ts';
 const id='00000000-0000-4000-8000-000000000010';
 const quote={candidate_count:2,already_enriched:0,billable:2,credits_required:2,credits_available:100,shortfall:0,overage_estimate_cents:0};
 const result={run_id:id,reservation_id:id,hits:1,zero_hits:0,failed:0,cached:0,unprocessed:1,status:'partial',credits_committed:1,credits_refunded:1,companies:[id]};
-async function getQuote(){
- await screen.findByLabelText('Candidates CSV');
- fireEvent.change(screen.getByLabelText('Candidates CSV'),{target:{value:'legal_name,state\nAcme,FL\nOther,GA'}});
+const csv = 'legal_name,state\nAcme,FL\nOther,GA';
+async function getQuote(value = csv, button = 'Run enrichment'){
+ fireEvent.change(await screen.findByLabelText('Candidates CSV'),{target:{value}});
  fireEvent.click(screen.getByRole('button',{name:'Get quote'}));
- await screen.findByRole('button',{name:'Run enrichment'});
+ return screen.findByRole('button',{name:button});
 }
 test('quote numbers render and shortfall blocks run',async()=>{
  fakeApi({...sessionRoutes,'POST /api/v1/enrichment/quote':()=>json({...quote,credits_available:0,shortfall:2})});
@@ -64,7 +64,6 @@ test.each([
 test.each([
  [402, 'insufficient_credits'],
  [409, 'idempotency_key_reuse'],
- [429, 'rate_limited'],
 ] as const)('%s %s clears the run key', async (status, code) => {
  let attempts = 0;
  const calls = fakeApi({...sessionRoutes,
@@ -82,6 +81,68 @@ test.each([
  expect(keys[0]).toBeTruthy();
  expect(keys[1]).toBeTruthy();
  expect(keys[1]).not.toBe(keys[0]);
+});
+
+test.each([true, false])('rate limiting keeps the run key with prior uncertainty %s', async unknown => {
+ const responses = [apiError(429, 'rate_limited', 'Too many requests'), json(result)];
+ if (unknown) responses.unshift(apiError(502, 'core_unavailable', 'Core unavailable'));
+ const calls = fakeApi({...sessionRoutes,
+  'POST /api/v1/enrichment/quote': () => json(quote),
+  'POST /api/v1/enrichment/run': () => responses.shift()!,
+ });
+ renderApp('/buy-boxes/' + id + '/enrich');
+ fireEvent.click(await getQuote());
+ if (unknown) fireEvent.click(await screen.findByRole('button', {name: 'Retry'}));
+ await screen.findByText('Too many requests');
+ const warning = screen.queryByText(/run may still be in progress/i);
+ if (unknown) expect(warning).toBeVisible();
+ else expect(warning).not.toBeInTheDocument();
+ const retry = screen.getByRole('button', {name: 'Retry'});
+ expect(retry).toBeEnabled();
+ fireEvent.click(retry);
+ await screen.findByRole('heading', {name: 'Run result'});
+ const runs = calls.filter(c => c.url.endsWith('/enrichment/run'));
+ const key = runs[0]!.headers.get('Idempotency-Key');
+ expect(key).toBeTruthy();
+ expect(runs.map(c => c.headers.get('Idempotency-Key'))).toEqual(Array(unknown ? 3 : 2).fill(key));
+ const bodies = await Promise.all(runs.map(c => c.text()));
+ expect(new Set(bodies).size).toBe(1);
+});
+
+test.each([true, false])('an equivalent CSV replays despite a shortfall after submitting other candidates %s', async submitOther => {
+ const responses = [apiError(502, 'core_unavailable', 'Core unavailable'), json(result)];
+ if (submitOther) responses.push(json(result));
+ let shortfall = 0;
+ const calls = fakeApi({...sessionRoutes,
+  'POST /api/v1/enrichment/quote': () => json({...quote, shortfall, credits_available: shortfall ? 0 : 100}),
+  'POST /api/v1/enrichment/run': () => responses.shift()!,
+ });
+ renderApp('/buy-boxes/' + id + '/enrich');
+ fireEvent.click(await getQuote());
+ await screen.findByRole('button', {name: 'Retry'});
+ if (submitOther) {
+  fireEvent.click(await getQuote('legal_name,state\nNew,FL'));
+  await screen.findByRole('heading', {name: 'Run result'});
+ } else {
+  fireEvent.change(screen.getByLabelText('Candidates CSV'), {target: {value: ''}});
+ }
+ shortfall = 2;
+ const retry = await getQuote('legal_name,state\n Acme , FL\nOther,GA\n ', 'Retry');
+ expect(screen.getByText('Not enough credits — 2 short')).toBeVisible();
+ expect(retry).toBeEnabled();
+ fireEvent.click(retry);
+ await screen.findByRole('heading', {name: 'Run result'});
+ const runs = calls.filter(c => c.url.endsWith('/enrichment/run'));
+ expect(runs).toHaveLength(submitOther ? 3 : 2);
+ const first = runs[0]!;
+ const replay = runs.at(-1)!;
+ expect(first.headers.get('Idempotency-Key')).toBeTruthy();
+ if (submitOther) {
+  expect(runs[1]!.headers.get('Idempotency-Key')).not.toBe(first.headers.get('Idempotency-Key'));
+  expect(await runs[1]!.json()).toMatchObject({candidates: [{legal_name: 'New', state: 'FL'}]});
+ }
+ expect(replay.headers.get('Idempotency-Key')).toBe(first.headers.get('Idempotency-Key'));
+ expect(await replay.text()).toBe(await first.text());
 });
 
 test('editing candidates after an unknown outcome starts a new run with a new key', async () => {
