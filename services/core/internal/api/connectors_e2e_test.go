@@ -2,11 +2,14 @@ package api
 
 import (
 	"context"
+	"encoding/csv"
+	"strings"
 	"testing"
 
 	"golang.org/x/time/rate"
 
 	"rowan.ai/rowan/services/core/internal/enrich"
+	"rowan.ai/rowan/services/core/internal/export"
 	"rowan.ai/rowan/services/core/internal/ledger"
 	"rowan.ai/rowan/services/core/internal/registry"
 )
@@ -73,4 +76,27 @@ func TestConnectorsSourcingLoop(t *testing.T) {
 	if sig["type"] != "registered_agent_change" || sig["citation"].(map[string]any)["table_name"] != "corevent" {
 		t.Fatalf("signal = %v", sig)
 	}
+
+	box := e.do("POST", "/v1/buy-boxes", token, "naics-box", cand{
+		"name": "HVAC", "criteria": cand{"naics_in": []string{"23822"}},
+	})
+	wantStatus(t, box, 201)
+	req := cand{"buy_box_id": str(t, decode(t, box), "id"), "columns": []string{"naics"}, "fit": []string{"match"}}
+	checkExport := func(key, value, redacted string) {
+		t.Helper()
+		rec := e.do("POST", "/v1/exports", token, key, req)
+		wantStatus(t, rec, 200)
+		rows, err := csv.NewReader(strings.NewReader(rec.Body.String())).ReadAll()
+		if err != nil || len(rows) != 2 || len(rows[1]) != 7 ||
+			rows[1][4] != value || rows[1][5] != "verified_filing" || !strings.HasPrefix(rows[1][6], "sam:") ||
+			rec.Header().Get("X-Rowan-Redacted-Fields") != redacted {
+			t.Fatalf("NAICS export: body=%q, headers=%v, err=%v", rec.Body.String(), rec.Header(), err)
+		}
+	}
+	checkExport("allowed-naics", "238220", "")
+	if _, err := e.pool.Exec(ctx, `UPDATE field_citations SET export_policy='fund_only'
+		WHERE canonical_company_id=$1 AND field_name='naics'`, companies[0].(string)); err != nil {
+		t.Fatal(err)
+	}
+	checkExport("gated-naics", export.Redacted, "naics")
 }

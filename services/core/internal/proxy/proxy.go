@@ -44,14 +44,20 @@ type Summary struct {
 	Signals     []Signal  `json:"signals"`
 }
 
+// Window returns the inclusive UTC time bounds for post-sale proxy signals.
+func Window(now time.Time) (start, end time.Time) {
+	now = now.UTC()
+	return now.AddDate(0, -9, 0), now.AddDate(0, -6, 0)
+}
+
 // Analyze includes known signals within the inclusive six-to-nine-month UTC
 // window. Only a verified disclosed transaction confirms a transfer.
 func Analyze(signals []Signal, now time.Time) Summary {
-	now = now.UTC()
+	start, end := Window(now)
 	summary := Summary{
 		Label:       LabelNone,
-		WindowStart: now.AddDate(0, -9, 0),
-		WindowEnd:   now.AddDate(0, -6, 0),
+		WindowStart: start,
+		WindowEnd:   end,
 		Signals:     make([]Signal, 0),
 	}
 	for _, signal := range signals {

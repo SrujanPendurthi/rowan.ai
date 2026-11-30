@@ -11,6 +11,7 @@ import (
 	"golang.org/x/time/rate"
 
 	"rowan.ai/rowan/services/core/internal/enrich"
+	"rowan.ai/rowan/services/core/internal/evaluate"
 	"rowan.ai/rowan/services/core/internal/ledger"
 	"rowan.ai/rowan/services/core/internal/quality"
 	"rowan.ai/rowan/services/core/internal/testdb"
@@ -70,10 +71,19 @@ func TestLookupByID(t *testing.T) {
 	if len(recs[0].Citations) == 0 || len(recs[0].Payload) == 0 {
 		t.Fatal("missing citations or payload")
 	}
+	primaryNAICS := false
 	for _, c := range recs[0].Citations {
+		if c.FieldName == "primary_naics" && string(c.Value) == `"238220"` {
+			primaryNAICS = true
+		}
 		if c.Status != quality.VerifiedFiling || c.ExportPolicy != quality.Allow || c.TableName != "sam_public_v2" || c.SourceRef != "sam_public_v2.dat" {
 			t.Fatalf("citation %+v", c)
 		}
+	}
+	result := evaluate.Evaluate(evaluate.Criteria{NAICSIn: []string{"23822"}}, recs[0].Citations)
+	if !primaryNAICS || result.Fit != evaluate.FitMatch || len(result.Criteria) != 1 ||
+		result.Criteria[0].Status != evaluate.StatusMet || result.Criteria[0].DataQualityStatus != quality.VerifiedFiling {
+		t.Fatalf("SAM NAICS evidence: primary_naics=%v, evaluation=%+v", primaryNAICS, result)
 	}
 }
 

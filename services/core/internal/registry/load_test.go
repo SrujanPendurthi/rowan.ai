@@ -398,3 +398,28 @@ func TestInsertSignalsRejectsInvalidCitation(t *testing.T) {
 		t.Fatal("invalid citation accepted")
 	}
 }
+
+func TestLoadPreservesPublicIDOnChangedReload(t *testing.T) {
+	pool := testdb.New(t)
+	ctx := t.Context()
+	row := entities(1)[0]
+	row.ExternalRef = "17ea9140-23b6-4219-9650-44f45be06652"
+	row.Raw["city"] = "Miami"
+	load := func() (id, city string) {
+		t.Helper()
+		if _, err := Load(ctx, pool, loadMeta(), sliceNext([]Entity{row}), nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := pool.QueryRow(ctx, `SELECT public_id::text, city FROM registry_entities
+			WHERE source_system=$1 AND external_ref=$2`, row.SourceSystem, row.ExternalRef).Scan(&id, &city); err != nil {
+			t.Fatal(err)
+		}
+		return id, city
+	}
+	firstID, firstCity := load()
+	row.Raw["city"] = "Tampa"
+	secondID, secondCity := load()
+	if firstID == "" || firstID == row.ExternalRef || firstID != secondID || firstCity != "Miami" || secondCity != "Tampa" {
+		t.Fatalf("reload projection: ids %q/%q, cities %q/%q", firstID, secondID, firstCity, secondCity)
+	}
+}

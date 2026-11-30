@@ -113,6 +113,9 @@ func citations(system, file string, loaded time.Time, e Entity) []quality.Citati
 			fields = append(fields, struct{ name, value string }{k, v})
 		}
 	}
+	if v, ok := e.Extra["primary_naics"].(string); system == "sam" && ok {
+		fields = append(fields, struct{ name, value string }{"naics", v})
+	}
 	var out []quality.Citation
 	for _, fv := range fields {
 		if fv.value != "" {
