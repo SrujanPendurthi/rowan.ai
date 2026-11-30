@@ -22,7 +22,9 @@ export function shouldKeepIdempotencyKey(error: unknown): boolean {
 }
 type Options = {method?:string; body?:unknown; idempotencyKey?:string; signal?:AbortSignal};
 let unauthorized = () => {};
+let authEpoch = 0;
 export function setUnauthorizedHandler(fn:()=>void):void { unauthorized=fn; }
+export function advanceAuthEpoch(): void { authEpoch++; }
 function unexpected(error: unknown): never {
   console.error(error);
   throw new ApiError(0,'unexpected_response','Unexpected response from the server.');
@@ -31,6 +33,7 @@ export function readResponseText(response: Response): Promise<string> {
   return response.text().catch(unexpected);
 }
 export async function apiRaw(path: string, opts: Options = {}): Promise<Response> {
+  const requestAuthEpoch = authEpoch;
   const headers: Record<string,string> = {};
   if (opts.body !== undefined) headers['Content-Type']='application/json';
   if (opts.idempotencyKey) headers['Idempotency-Key']=opts.idempotencyKey;
@@ -40,7 +43,11 @@ export async function apiRaw(path: string, opts: Options = {}): Promise<Response
       ...(opts.body !== undefined ? {body:JSON.stringify(opts.body)} : {})});
     opts.signal?.throwIfAborted();
   } catch { throw new ApiError(0,'network_error','Network error. Please retry.'); }
-  if (response.status===401 && path!=='/auth/login' && path!=='/me') unauthorized();
+  // Other in-flight requests belong to an older epoch once this session expires.
+  if (response.status === 401 && requestAuthEpoch === authEpoch && path !== '/auth/login' && path !== '/me') {
+    advanceAuthEpoch();
+    unauthorized();
+  }
   if (!response.ok) {
     let body: unknown;
     try { body=await response.json(); } catch(error) { return unexpected(error); }

@@ -7,6 +7,7 @@ const id='00000000-0000-4000-8000-000000000010';
 const quote={candidate_count:2,already_enriched:0,billable:2,credits_required:2,credits_available:100,shortfall:0,overage_estimate_cents:0};
 const result={run_id:id,reservation_id:id,hits:1,zero_hits:0,failed:0,cached:0,unprocessed:1,status:'partial',credits_committed:1,credits_refunded:1,companies:[id]};
 const csv = 'legal_name,state\nAcme,FL\nOther,GA';
+const otherCsv = 'legal_name,state\nNew,FL';
 async function getQuote(value = csv, button = 'Run enrichment'){
  fireEvent.change(await screen.findByLabelText('Candidates CSV'),{target:{value}});
  fireEvent.click(screen.getByRole('button',{name:'Get quote'}));
@@ -107,6 +108,99 @@ test.each([true, false])('rate limiting keeps the run key with prior uncertainty
  expect(runs.map(c => c.headers.get('Idempotency-Key'))).toEqual(Array(unknown ? 3 : 2).fill(key));
  const bodies = await Promise.all(runs.map(c => c.text()));
  expect(new Set(bodies).size).toBe(1);
+});
+
+test('a fresh quote with a shortfall blocks retry after an initial 429', async () => {
+ let shortfall = 0;
+ const calls = fakeApi({...sessionRoutes,
+  'POST /api/v1/enrichment/quote': () => json({...quote, shortfall, credits_available: shortfall ? 0 : 100}),
+  'POST /api/v1/enrichment/run': () => apiError(429, 'rate_limited', 'Too many requests'),
+ });
+ renderApp('/buy-boxes/' + id + '/enrich');
+ fireEvent.click(await getQuote());
+ await screen.findByText('Too many requests');
+ expect(screen.getByRole('button', {name: 'Retry'})).toBeEnabled();
+ shortfall = 2;
+ fireEvent.click(screen.getByRole('button', {name: 'Get quote'}));
+ expect(await screen.findByText('Not enough credits — 2 short')).toBeVisible();
+ const retry = screen.getByRole('button', {name: 'Retry'});
+ expect(retry).toBeDisabled();
+ fireEvent.click(retry);
+ expect(calls.filter(c => c.url.endsWith('/enrichment/run'))).toHaveLength(1);
+});
+
+test('alternating between two unknown runs reuses each candidate set’s key', async () => {
+ const calls = fakeApi({...sessionRoutes,
+  'POST /api/v1/enrichment/quote': () => json(quote),
+  'POST /api/v1/enrichment/run': () => apiError(502, 'core_unavailable', 'Core unavailable'),
+ });
+ renderApp('/buy-boxes/' + id + '/enrich');
+ for (const [candidates, label] of [[csv, 'Run enrichment'], [otherCsv, 'Run enrichment'], [csv, 'Retry'], [otherCsv, 'Retry']] as const) {
+  fireEvent.click(await getQuote(candidates, label));
+  await screen.findByText('Core unavailable');
+ }
+ const runs = calls.filter(c => c.url.endsWith('/enrichment/run'));
+ const keys = runs.map(c => c.headers.get('Idempotency-Key'));
+ const [first, second] = keys;
+ expect(first).toBeTruthy();
+ expect(second).toBeTruthy();
+ expect(second).not.toBe(first);
+ expect(keys).toEqual([first, second, first, second]);
+ const [bodyA, bodyB, replayA, replayB] = await Promise.all(runs.map(c => c.text()));
+ expect(bodyA).not.toBe(bodyB);
+ expect(replayA).toBe(bodyA);
+ expect(replayB).toBe(bodyB);
+});
+
+test('a successful retry clears the key for a new run with identical candidates', async () => {
+ let attempts = 0;
+ const calls = fakeApi({...sessionRoutes,
+  'POST /api/v1/enrichment/quote': () => json(quote),
+  'POST /api/v1/enrichment/run': () => attempts++ === 0 ? apiError(502, 'core_unavailable', 'Core unavailable') : json(result),
+ });
+ renderApp('/buy-boxes/' + id + '/enrich');
+ fireEvent.click(await getQuote());
+ fireEvent.click(await screen.findByRole('button', {name: 'Retry'}));
+ await screen.findByRole('heading', {name: 'Run result'});
+ fireEvent.click(await getQuote());
+ await waitFor(() => expect(screen.queryByRole('button', {name: 'Run enrichment'})).not.toBeInTheDocument());
+ const runs = calls.filter(c => c.url.endsWith('/enrichment/run'));
+ expect(runs).toHaveLength(3);
+ const [first, retry, next] = runs.map(c => c.headers.get('Idempotency-Key'));
+ expect(first).toBeTruthy();
+ expect(retry).toBe(first);
+ expect(next).toBeTruthy();
+ expect(next).not.toBe(first);
+ expect(new Set(await Promise.all(runs.map(c => c.text()))).size).toBe(1);
+});
+
+test('definite rejection of a retry leaves the other candidate set’s key intact', async () => {
+ const responses = [
+  apiError(502, 'core_unavailable', 'Core unavailable'),
+  apiError(502, 'core_unavailable', 'Core unavailable'),
+  apiError(402, 'insufficient_credits', 'Run rejected'),
+  json(result),
+ ];
+ const calls = fakeApi({...sessionRoutes,
+  'POST /api/v1/enrichment/quote': () => json(quote),
+  'POST /api/v1/enrichment/run': () => responses.shift()!,
+ });
+ renderApp('/buy-boxes/' + id + '/enrich');
+ fireEvent.click(await getQuote());
+ await screen.findByText('Core unavailable');
+ fireEvent.click(await getQuote(otherCsv));
+ await screen.findByText('Core unavailable');
+ fireEvent.click(screen.getByRole('button', {name: 'Retry'}));
+ await screen.findByText('Run rejected');
+ expect(screen.getByRole('button', {name: 'Run enrichment'})).toBeEnabled();
+ fireEvent.click(await getQuote(csv, 'Retry'));
+ await screen.findByRole('heading', {name: 'Run result'});
+ const keys = calls.filter(c => c.url.endsWith('/enrichment/run')).map(c => c.headers.get('Idempotency-Key'));
+ const [first, second] = keys;
+ expect(first).toBeTruthy();
+ expect(second).toBeTruthy();
+ expect(second).not.toBe(first);
+ expect(keys).toEqual([first, second, second, first]);
 });
 
 test.each([true, false])('an equivalent CSV replays despite a shortfall after submitting other candidates %s', async submitOther => {

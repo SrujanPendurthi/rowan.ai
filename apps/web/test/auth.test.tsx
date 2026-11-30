@@ -7,7 +7,7 @@ import {LoginPage} from '../src/auth/LoginPage.tsx';
 import {SignupPage} from '../src/auth/SignupPage.tsx';
 import {Layout} from '../src/ui/Layout.tsx';
 import { expect, test } from 'vitest';
-import { act, screen, fireEvent, waitFor } from '@testing-library/react';
+import { act, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { apiError, deferredResponse, fakeApi, renderApp, json, account, sessionRoutes } from './fakeApi.ts';
 const denied = () => json({error:{code:'unauthorized',message:'authentication required'}},401);
 function fill() {
@@ -83,9 +83,10 @@ test.each(['/\\evil.com','/%09/evil.com','//evil.com','https://evil.com','/buy-b
 function CurrentLocation(){const location=useLocation();return <output data-testid="location">{location.pathname+location.search+location.hash}</output>;}
 
 function AuthControls() {
-  const {expired, loading, me, refresh} = useAuth();
+  const {expired, loading, me, refresh, signOut} = useAuth();
   return <>
     <output data-testid="auth-status">{loading ? 'Loading' : me?.user.email ?? (expired ? 'Expired' : 'Signed out')}</output>
+    {loading && <button onClick={() => void signOut()}>Sign out</button>}
     <button onClick={() => void refresh().catch(() => {})}>Refresh session</button>
     <button onClick={() => void apiRaw('/session-probe').catch(() => {})}>Check session</button>
   </>;
@@ -106,27 +107,52 @@ const staleAccount = {...account, user: {...account.user, email: 'stale@example.
 
 test('successful logout invalidates an in-flight refresh', async () => {
   const late = deferredResponse();
+  const probe = deferredResponse();
   let meCalls = 0;
   const calls = fakeApi({...sessionRoutes, 'GET /api/me': () => ++meCalls === 1 ? json(account) : late.response,
+    'GET /api/session-probe': () => probe.response,
     'POST /api/auth/logout': () => new Response(null, {status: 204}),
   });
   renderAuth('/buy-boxes');
   await screen.findByRole('button', {name: 'Sign out'});
   fireEvent.click(screen.getByRole('button', {name: 'Refresh session'}));
+  fireEvent.click(screen.getByRole('button', {name: 'Check session'}));
   await waitFor(() => expect(meCalls).toBe(2));
   fireEvent.click(screen.getByRole('button', {name: 'Sign out'}));
   await screen.findByRole('heading', {name: 'Log in'});
   expect(calls.filter(c => c.url.endsWith('/auth/logout'))).toHaveLength(1);
-  await act(async () => { late.resolve(json(staleAccount)); });
+  await act(async () => {
+    late.resolve(json(staleAccount));
+    probe.resolve(denied());
+  });
   expect(screen.getByTestId('auth-status')).toHaveTextContent('Signed out');
 });
 
-test('failed logout keeps the session usable and ignores a refresh started before logout', async () => {
+test('signing out during initial loading discards the initial session', async () => {
+  const initial = deferredResponse();
+  const calls = fakeApi({
+    'GET /api/me': () => initial.response,
+    'POST /api/auth/logout': () => new Response(null, {status: 204}),
+  });
+  renderAuth('/buy-boxes');
+  expect(screen.getByText('Loading…')).toBeVisible();
+  expect(calls.some(c => c.url.endsWith('/me'))).toBe(true);
+  fireEvent.click(screen.getByRole('button', {name: 'Sign out'}));
+  await screen.findByRole('heading', {name: 'Log in'});
+  await act(async () => { initial.resolve(json(staleAccount)); });
+  expect(screen.getByTestId('auth-status')).toHaveTextContent('Signed out');
+  expect(screen.getByTestId('location').textContent).toBe('/login');
+});
+
+test.each([
+  ['server error', () => apiError(502, 'core_unavailable', 'Logout unavailable'), 'Logout unavailable'],
+  ['network error', () => { throw new TypeError('offline'); }, 'Network error. Please retry.'],
+] as const)('logout failing with a %s keeps the session usable', async (_failure, failLogout, message) => {
   const late = deferredResponse();
-  const logout = deferredResponse();
+  const logout = Promise.withResolvers<void>();
   let meCalls = 0;
   fakeApi({...sessionRoutes, 'GET /api/me': () => ++meCalls === 2 ? late.response : json(account),
-    'POST /api/auth/logout': () => logout.response,
+    'POST /api/auth/logout': () => logout.promise.then(failLogout),
   });
   renderAuth('/buy-boxes');
   await screen.findByRole('button', {name: 'Sign out'});
@@ -135,10 +161,27 @@ test('failed logout keeps the session usable and ignores a refresh started befor
   fireEvent.click(screen.getByRole('button', {name: 'Sign out'}));
   await act(async () => { late.resolve(json(staleAccount)); });
   expect(screen.getByTestId('auth-status')).toHaveTextContent(account.user.email);
-  await act(async () => { logout.resolve(apiError(502, 'core_unavailable', 'Logout unavailable')); });
-  expect(await screen.findByText('Logout unavailable')).toBeVisible();
+  await act(async () => { logout.resolve(); });
+  expect(await screen.findByRole('alert')).toHaveTextContent(message);
   expect(screen.getByTestId('location')).toHaveTextContent('/buy-boxes');
   expect(screen.getByRole('button', {name: 'Sign out'})).toBeEnabled();
+});
+
+test('logout failing with a 401 expires the session and discards the in-flight refresh', async () => {
+  const late = deferredResponse();
+  let meCalls = 0;
+  fakeApi({...sessionRoutes, 'GET /api/me': () => ++meCalls === 1 ? json(account) : late.response,
+    'POST /api/auth/logout': denied,
+  });
+  renderAuth('/buy-boxes');
+  await screen.findByRole('button', {name: 'Sign out'});
+  fireEvent.click(screen.getByRole('button', {name: 'Refresh session'}));
+  expect(meCalls).toBe(2);
+  fireEvent.click(screen.getByRole('button', {name: 'Sign out'}));
+  expect(await screen.findByText('Your session expired')).toBeVisible();
+  await act(async () => { late.resolve(json(staleAccount)); });
+  expect(screen.getByTestId('auth-status')).toHaveTextContent('Expired');
+  expect(screen.getByTestId('location').textContent).toBe('/login?next=%2Fbuy-boxes&expired=1');
 });
 
 test('a 401 clears initial loading and invalidates the in-flight refresh', async () => {
@@ -154,8 +197,44 @@ test('a 401 clears initial loading and invalidates the in-flight refresh', async
   expect(screen.getByTestId('auth-status')).toHaveTextContent('Expired');
 });
 
-test.each([['/login', 'Log in', 200], ['/signup', 'Sign up', 201]] as const)(
-  '%s stays on the form when a 401 supersedes its refresh',
+const authForms = [['/login', 'Log in', 200], ['/signup', 'Sign up', 201]] as const;
+
+function submitAuthForm(path: string, label: string) {
+  fill();
+  if (path === '/signup') fireEvent.change(screen.getByLabelText('Workspace name'), {target: {value: 'Desk'}});
+  fireEvent.click(screen.getByRole('button', {name: label}));
+}
+
+test.each(authForms)(
+  '%s ignores a pre-session 401 that arrives during its refresh',
+  async (path, label, status) => {
+    const authentication = deferredResponse();
+    const refresh = deferredResponse();
+    const probe = deferredResponse();
+    let meCalls = 0;
+    fakeApi({...sessionRoutes, 'GET /api/me': () => ++meCalls === 1 ? denied() : refresh.response,
+      ['POST /api/auth' + path]: () => authentication.response,
+      'GET /api/session-probe': () => probe.response,
+    });
+    renderApp(path);
+    submitAuthForm(path, label);
+    const earlierRequest = apiRaw('/session-probe').catch(error => error);
+    await act(async () => { authentication.resolve(json(account, status)); });
+    expect(meCalls).toBe(2);
+    await act(async () => {
+      probe.resolve(denied());
+      expect(await earlierRequest).toMatchObject({status: 401});
+    });
+    await act(async () => { refresh.resolve(json(account)); });
+    expect(await screen.findByRole('heading', {name: 'Buy-Boxes'})).toBeVisible();
+    fireEvent.click(screen.getByRole('link', {name: 'Exports'}));
+    expect(await screen.findByRole('heading', {name: 'Export center'})).toBeVisible();
+    expect(screen.getByRole('button', {name: 'Sign out'})).toBeVisible();
+  },
+);
+
+test.each(authForms)(
+  '%s shows recovery instructions when a current-session 401 supersedes its refresh',
   async (path, label, status) => {
     const late = deferredResponse();
     let meCalls = 0;
@@ -163,16 +242,21 @@ test.each([['/login', 'Log in', 200], ['/signup', 'Sign up', 201]] as const)(
       ['POST /api/auth' + path]: () => json(account, status),
       'GET /api/session-probe': denied,
     });
-    renderAuth(path);
-    fill();
-    if (path === '/signup') fireEvent.change(screen.getByLabelText('Workspace name'), {target: {value: 'Desk'}});
-    fireEvent.click(screen.getByRole('button', {name: label}));
+    renderApp(path);
+    submitAuthForm(path, label);
     await waitFor(() => expect(meCalls).toBe(2));
-    fireEvent.click(screen.getByRole('button', {name: 'Check session'}));
-    await waitFor(() => expect(screen.getByTestId('auth-status')).toHaveTextContent('Expired'));
-    await act(async () => { late.resolve(json(staleAccount)); });
-    expect(screen.getByTestId('location').textContent).toBe(path);
+    await act(async () => {
+      await expect(apiRaw('/session-probe')).rejects.toMatchObject({status: 401});
+      late.resolve(json(staleAccount));
+    });
+    expect(screen.getByRole('heading', {name: label})).toBeVisible();
     expect(screen.getByRole('button', {name: label})).toBeEnabled();
-    expect(screen.getByTestId('auth-status')).toHaveTextContent('Expired');
+    const alert = screen.getByRole('alert');
+    expect(alert).toBeVisible();
+    if (path === '/login') expect(alert).toHaveTextContent(/try logging in again/i);
+    else {
+      expect(alert).toHaveTextContent(/account was created/i);
+      expect(within(alert).getByRole('link', {name: 'Log in'})).toHaveAttribute('href', '/login');
+    }
   },
 );

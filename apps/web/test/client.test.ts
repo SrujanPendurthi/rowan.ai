@@ -1,6 +1,6 @@
 import { expect, test, vi } from 'vitest';
 import { z } from 'zod';
-import { ApiError, api, setUnauthorizedHandler, shouldKeepIdempotencyKey } from '../src/api/client.ts';
+import { ApiError, api, apiRaw, setUnauthorizedHandler, shouldKeepIdempotencyKey } from '../src/api/client.ts';
 test('success parses; idempotency and JSON headers reach fetch', async () => {
   const fetcher = vi.fn().mockResolvedValue(Response.json({value:1,extra:true}));
   vi.stubGlobal('fetch', fetcher);
@@ -35,6 +35,22 @@ test('initial me 401 does not call expiry handler',async()=>{
  vi.stubGlobal('fetch',vi.fn().mockResolvedValue(Response.json({error:{code:'unauthorized',message:'authentication required'}},{status:401})));
  await expect(api('/me',z.string())).rejects.toThrow();expect(handler).not.toHaveBeenCalled();
 });
+
+test('one 401 expires the epoch and later 401s from that epoch only reject their callers', async () => {
+  const late = Promise.withResolvers<Response>();
+  const deny = () => Response.json({error: {code: 'unauthorized', message: 'Expired'}}, {status: 401});
+  const handler = vi.fn();
+  setUnauthorizedHandler(handler);
+  vi.stubGlobal('fetch', vi.fn().mockReturnValueOnce(late.promise).mockResolvedValueOnce(deny()));
+  const earlierRequest = apiRaw('/late').catch(error => error);
+
+  await expect(apiRaw('/current')).rejects.toMatchObject({status: 401});
+  expect(handler).toHaveBeenCalledTimes(1);
+  late.resolve(deny());
+  expect(await earlierRequest).toMatchObject({status: 401});
+  expect(handler).toHaveBeenCalledTimes(1);
+});
+
 
 test('a 401 leaves the key available for replay', () => {
   expect(shouldKeepIdempotencyKey(new ApiError(401, 'unauthorized', 'Authentication required'))).toBe(true);
