@@ -42,15 +42,26 @@ Exact prices; Stripe account owner; tax handling; what happens to credits after 
 - [ ] Insert the event, then process; a processed event returns 200 without work; a processing failure leaves it unprocessed and returns 500 so Stripe retries. Unknown types are stored and acknowledged.
 - [ ] Commit `feat(core): verified billing event intake`.
 
-### Task 2: Subscription state and grants
+### Task 2: Grants and entitlement from paid invoices (redesigned 2026-11-30)
 
-**Files:** Create `services/core/internal/billing/apply.go`. Modify `ledger` only to expose transaction-taking variants of the two grant functions.
+Two reviews showed that deriving entitlement from subscription snapshots fails when events are late, repeated or out of order. Money received is the only input that matters.
 
-- [ ] Subscription created, updated, deleted: update account and workspace tier; ignore an event older than the stored state.
-- [ ] Paid subscription invoice: `GrantPeriod` for that invoice's period, guarded by `billing_grants(source_id = invoice id)`. A paid credit pack: `GrantTopup`, guarded by its payment id.
-- [ ] Failed payment: status only. Canceled: no new grants; existing lots expire normally; tier drops only at period end. Refund or dispute: recorded and flagged for the operator, no automatic credit removal.
-- [ ] Tests for every Review Focus line, with `ledger.CheckInvariants` after each.
-- [ ] Commit `feat(core): grant credits from paid invoices`.
+**Files:** `services/core/internal/billing/*`, `ledger`, migrations folded into one unreleased `0011_billing.sql`.
+
+**Rules:**
+1. A workspace links to one Stripe customer. It is not bound to a subscription. The link comes from stored customer id or our own checkout metadata; a conflict is flagged, never granted.
+2. A qualifying paid invoice (status paid, total above 0, reason create or cycle, exactly one recurring non-proration line with positive amount and quantity 1, known tier price) records one paid period and grants once, keyed by invoice id. Payment from customer balance qualifies. Anything else paid is flagged for the operator.
+3. Effective tier = the higher of the workspace base tier and the best tier among paid periods covering now, each extended by a grace of 72 hours so a renewal can settle. Nothing else changes the tier. It is recomputed by one function, in the event transaction and by the sweep.
+4. `workspaces.base_tier` is the tier set by an operator or signup. Billing never writes it.
+5. Subscription events update display fields only (status, renewal date). Order errors there cannot affect credits or tier.
+6. The same subscription may not grant two overlapping periods; the second is flagged. Different subscriptions may both grant: both were paid. Manual and Stripe overlap keeps the existing rule.
+7. Missing link: stay unprocessed and retry without an expiry; visible to the operator.
+8. Refund, dispute, credit note, proration and cancellation never remove credits or tier automatically; they are flagged. A cancelled subscription's paid period runs to its end.
+
+- [ ] Tests for every rule and for each event sequence in the two reviews, in every delivery order that differs, with `ledger.CheckInvariants`. One property test applies a fixed set of events in shuffled, duplicated order and expects the same credits and the same tier.
+- [ ] Commit `refactor(core): derive billing entitlement from paid invoices`.
+
+**Product calls for the user:** the 72-hour grace; mid-period upgrades take effect at the next paid cycle (the proration payment is flagged); refunds do not claw back credits.
 
 ### Task 3: Checkout and portal
 
