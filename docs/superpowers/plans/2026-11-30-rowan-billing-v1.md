@@ -75,3 +75,18 @@ Two reviews showed that deriving entitlement from subscription snapshots fails w
 
 - [ ] `rowanctl billing unprocessed` lists stuck events; `rowanctl billing retry --event ID` reprocesses one through the same code path.
 - [ ] Commit `feat(core): billing operator commands`.
+
+## Before enabling test mode
+
+Review of `a751770` (2026-11-30). None of these are reachable while `ROWAN_BILLING=off`.
+
+- [ ] A replayed idempotency key can return the URL of a checkout session that a newer request already expired; an old key whose record is gone can expire the newer session.
+- [ ] A customer who cancelled immediately and still has paid days cannot resubscribe, while the page still offers it. Decide: block with a clear end date, or allow. The check also ignores the 72-hour grace.
+- [ ] A definite Stripe 4xx on session creation leaves the pending request stuck: retried for 23 hours, then "needs review" with no operator command to clear it.
+- [ ] On browsers without the Navigation API, buttons unlock after 5 seconds; page restore does not reload status.
+- [ ] `compose.prod.yml` does not pass `ROWAN_STRIPE_SECRET_KEY` or `ROWAN_WEB_ORIGIN` to core.
+- [ ] Tests for the paths above, and concurrent webhook delivery against `rowanctl billing retry`.
+
+## Before live mode
+
+Resolve "Waiting on the user", remove the test-only gates deliberately, and run the flow in a real Stripe test account end to end.

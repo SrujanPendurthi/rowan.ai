@@ -17,7 +17,7 @@ Items marked **(proposed)** are the author's calls and have not been confirmed b
 | 6 | Registry discovery and enrichment overlap guard | `2026-11-30-rowan-discovery-v1.md` | Built and tested on `feat/discovery-v1`; full-size load not tried |
 | 7 | Deployment and account recovery | `2026-11-30-rowan-ops-v1.md` (account-free part) | Built on `feat/ops-v1`; images, backup scripts and CI not run; hosting and email wait on decisions |
 | Pilot | Real Florida data with real users | None | Not started |
-| 5 | Stripe billing | `2026-11-30-rowan-billing-v1.md` | Planned |
+| 5 | Stripe billing | `2026-11-30-rowan-billing-v1.md` | Built and tested against fakes on `feat/billing-v1`, off by default; checkout has open items before test mode |
 | 4b | More post-sale signals and commercial data | None | Not started |
 | 8 | Teams | None | Not started |
 | 9 | More states | None | Not started |
