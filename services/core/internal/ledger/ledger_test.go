@@ -100,8 +100,7 @@ func TestGrantPeriodRollsIncludedToRollover(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Task 5 supplies settlement; emulate a completed reservation for this grant fixture.
-	if _, err := pool.Exec(ctx, `UPDATE credit_reservations SET status='committed', committed_amount=amount, settled_at=$2 WHERE id=$1`, reservation.ID, testNow); err != nil {
+	if _, err := Settle(ctx, pool, reservation.ID, 100, testNow); err != nil {
 		t.Fatal(err)
 	}
 	feb := testNow.AddDate(0, 1, 0)
@@ -111,6 +110,7 @@ func TestGrantPeriodRollsIncludedToRollover(t *testing.T) {
 	countRows(t, pool, `SELECT count(*) FROM credit_buckets WHERE bucket_type='rollover' AND balance_remaining=400 AND expires_at=$1 AND granted_at=$2`, 1, testNow.AddDate(0, 0, 60), testNow)
 	countRows(t, pool, `SELECT count(*) FROM credit_buckets WHERE bucket_type='included' AND balance_remaining=500 AND expires_at=$1 AND granted_at=$2`, 1, feb.AddDate(0, 0, 60), feb)
 	countRows(t, pool, `SELECT count(*) FROM credit_ledger_entries WHERE entry_type='grant' AND amount=500 AND reservation_id IS NULL AND created_at IN ($1,$2)`, 2, testNow, feb)
+	assertInvariants(t, pool, workspace)
 }
 
 func TestGrantPeriodIdempotent(t *testing.T) {
@@ -123,6 +123,7 @@ func TestGrantPeriodIdempotent(t *testing.T) {
 	}
 	countRows(t, pool, `SELECT count(*) FROM credit_buckets`, 1)
 	countRows(t, pool, `SELECT count(*) FROM credit_ledger_entries`, 1)
+	assertInvariants(t, pool, workspace)
 }
 
 func TestReserveFIFOOrder(t *testing.T) {
@@ -395,6 +396,7 @@ func TestGrantPeriodTierAndTopup(t *testing.T) {
 			}
 			countRows(t, pool, `SELECT count(*) FROM credit_buckets WHERE bucket_type='topup' AND granted=73 AND balance_remaining=73 AND granted_at=$1 AND expires_at=$2 AND period_start IS NULL`, 1, at, at.AddDate(0, 0, 365))
 			countRows(t, pool, `SELECT count(*) FROM credit_ledger_entries WHERE entry_type='grant' AND amount=73 AND reservation_id IS NULL AND created_at=$1`, 1, at)
+			assertInvariants(t, pool, workspace)
 		})
 	}
 }
@@ -424,6 +426,7 @@ func TestGrantPeriodConcurrentAndReplayAfterRollover(t *testing.T) {
 	countRows(t, pool, `SELECT count(*) FROM credit_buckets`, 2)
 	countRows(t, pool, `SELECT count(*) FROM credit_buckets WHERE bucket_type='included'`, 1)
 	countRows(t, pool, `SELECT count(*) FROM credit_ledger_entries`, 2)
+	assertInvariants(t, pool, workspace)
 }
 
 func TestSpendCapUTCMonthAndStatuses(t *testing.T) {
@@ -574,6 +577,76 @@ func TestSpendCapZeroAndBigintBoundary(t *testing.T) {
 				t.Fatalf("error = %v", err)
 			}
 			bucketBalance(t, pool, id, math.MaxInt64)
+		})
+	}
+}
+
+func TestGrantPeriodTxConcurrentWithReserveSettleAndExpire(t *testing.T) {
+	for _, heldAmount := range []int64{450, 500} {
+		t.Run(fmt.Sprint(heldAmount), func(t *testing.T) {
+			pool := testdb.New(t)
+			workspace := seedWorkspace(t, pool, Solo)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+
+			start := testNow.AddDate(0, 0, 60)
+			if err := GrantPeriod(ctx, pool, workspace, testNow); err != nil {
+				t.Fatal(err)
+			}
+			held := reserveForSettlement(t, pool, workspace, "old_lot", heldAmount, start.Add(-time.Second))
+			if err := GrantTopup(ctx, pool, workspace, 100, start); err != nil {
+				t.Fatal(err)
+			}
+			assertInvariants(t, pool, workspace)
+
+			tx, err := pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback(ctx)
+			granted, err := GrantPeriodTx(ctx, tx, workspace, start, &PurchasedPeriod{
+				SubscriptionID: "sub_concurrent", Tier: DealTeam, End: start.AddDate(0, 1, 0),
+			})
+			if err != nil || !granted {
+				t.Fatalf("grant = %v, %v", granted, err)
+			}
+
+			results := make(chan error, 3)
+			var started sync.WaitGroup
+			started.Add(3)
+			go func() {
+				started.Done()
+				_, err := Reserve(ctx, pool, ReserveRequest{WorkspaceID: workspace, IdempotencyKey: "new_reserve", Amount: 20}, start)
+				results <- err
+			}()
+			go func() {
+				started.Done()
+				_, err := Settle(ctx, pool, held.ID, heldAmount-50, start)
+				results <- err
+			}()
+			go func() {
+				started.Done()
+				_, err := ExpireDue(ctx, pool, start)
+				results <- err
+			}()
+			started.Wait()
+			if err := tx.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			for range 3 {
+				if err := <-results; err != nil {
+					t.Error(err)
+				}
+			}
+			assertInvariants(t, pool, workspace)
+			// A settlement after the concurrent sweep can refund to an expired lot.
+			if _, err := ExpireDue(ctx, pool, start); err != nil {
+				t.Fatal(err)
+			}
+			countRows(t, pool, `SELECT count(*) FROM credit_buckets WHERE bucket_type='included'`, 1)
+			countRows(t, pool, `SELECT count(*) FROM credit_buckets WHERE bucket_type='rollover' AND granted=500 AND balance_remaining=0`, 1)
+			countRows(t, pool, `SELECT sum(amount)::bigint FROM credit_ledger_entries WHERE entry_type='expire'`, 550-heldAmount)
+			assertInvariants(t, pool, workspace)
 		})
 	}
 }

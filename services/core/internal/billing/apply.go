@@ -3,6 +3,7 @@ package billing
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -17,19 +18,24 @@ type eventIssue string
 func (i eventIssue) Error() string { return string(i) }
 
 const (
-	issueForeignAccount  eventIssue = "foreign_stripe_account"
-	issueVersion         eventIssue = "unsupported_stripe_version"
-	issueMalformed       eventIssue = "invalid_billing_object"
-	issueMissingLink     eventIssue = "missing_workspace_link"
-	issueMissingWS       eventIssue = "workspace_not_found"
-	issueLinkMismatch    eventIssue = "workspace_link_mismatch"
-	issueUnknownPrice    eventIssue = "unknown_billing_price"
-	issueAmbiguousLines  eventIssue = "ambiguous_invoice_lines"
-	issueAmbiguousState  eventIssue = "ambiguous_subscription_order"
-	issuePeriodOccupied  eventIssue = "period_already_granted"
-	issueCanceledInvoice eventIssue = "invoice_after_cancellation"
-	issueRefund          eventIssue = "refund_needs_review"
-	issueDispute         eventIssue = "dispute_needs_review"
+	issueForeignAccount         eventIssue = "foreign_stripe_account"
+	issueVersion                eventIssue = "unsupported_stripe_version"
+	issueMalformed              eventIssue = "invalid_billing_object"
+	issueMissingLink            eventIssue = "missing_workspace_link"
+	issueMissingWS              eventIssue = "workspace_not_found"
+	issueLinkMismatch           eventIssue = "workspace_link_mismatch"
+	issueUnknownPrice           eventIssue = "unknown_billing_price"
+	issueAmbiguousLines         eventIssue = "ambiguous_invoice_lines"
+	issueAmbiguousState         eventIssue = "ambiguous_subscription_order"
+	issuePeriodOccupied         eventIssue = "period_already_granted"
+	issueCanceledInvoice        eventIssue = "invoice_after_cancellation"
+	issueReplacementPending     eventIssue = "subscription_replacement_pending"
+	issueConcurrentSubscription eventIssue = "concurrent_subscription"
+	issueQuantity               eventIssue = "unsupported_billing_quantity"
+	issuePaidInvoice            eventIssue = "paid_invoice_needs_review"
+	issueCreditNote             eventIssue = "credit_note_needs_review"
+	issueRefund                 eventIssue = "refund_needs_review"
+	issueDispute                eventIssue = "dispute_needs_review"
 )
 
 type stripeProcessor struct {
@@ -49,6 +55,7 @@ func (p *stripeProcessor) Process(ctx context.Context, tx pgx.Tx, event Event) e
 	case "customer.subscription.created", "customer.subscription.updated", "customer.subscription.deleted",
 		"invoice.paid", "invoice.payment_failed", "checkout.session.completed", "checkout.session.async_payment_succeeded",
 		"charge.refunded", "refund.created", "refund.updated", "refund.failed",
+		"credit_note.created", "credit_note.updated", "credit_note.voided",
 		"charge.dispute.created", "charge.dispute.updated", "charge.dispute.closed",
 		"charge.dispute.funds_withdrawn", "charge.dispute.funds_reinstated":
 	default:
@@ -78,6 +85,8 @@ func (p *stripeProcessor) Process(ctx context.Context, tx pgx.Tx, event Event) e
 		return p.checkout(ctx, tx, env)
 	case "charge.refunded", "refund.created", "refund.updated", "refund.failed":
 		return issueRefund
+	case "credit_note.created", "credit_note.updated", "credit_note.voided":
+		return issueCreditNote
 	default:
 		return issueDispute
 	}
@@ -129,6 +138,9 @@ func (p *stripeProcessor) invoice(ctx context.Context, tx pgx.Tx, env stripeEven
 		return issueMalformed
 	}
 	if invoice.Parent.Type != "subscription_details" {
+		if paid && invoice.Status == "paid" {
+			return issuePaidInvoice
+		}
 		return nil
 	}
 	link := invoice.Parent.Details
@@ -155,39 +167,58 @@ func (p *stripeProcessor) invoice(ctx context.Context, tx pgx.Tx, env stripeEven
 		}
 		return nil
 	}
-	if invoice.Status != "paid" || invoice.AmountPaid <= 0 || invoice.AmountDue <= 0 || invoice.Total <= 0 {
+	if invoice.Status != "paid" {
 		return nil
 	}
-	account, err := linkAccount(ctx, tx, invoice.Customer, link.Subscription, link.Metadata.Workspace, 0)
+	// Customer invoice balance can settle the full total without a new payment.
+	// https://docs.stripe.com/billing/customer/balance
+	if invoice.Total <= 0 || (invoice.Reason != "subscription_create" && invoice.Reason != "subscription_cycle") {
+		return issuePaidInvoice
+	}
+	line, err := paidRecurringLine(invoice)
 	if err != nil {
 		return err
 	}
-	if invoice.Reason != "subscription_create" && invoice.Reason != "subscription_cycle" {
-		return nil // A mid-period rebill cannot buy a second allocation.
-	}
-	line, err := paidRecurringLine(invoice)
-	if err != nil || line == nil {
-		return err
-	}
-	start := time.Unix(line.Period.Start, 0).UTC()
-	if account.canceledAt != nil && (!time.Unix(env.Created, 0).Before(*account.canceledAt) || !start.Before(*account.canceledAt)) {
-		return issueCanceledInvoice
-	}
-	if !account.retired {
-		if err := recordPaymentStatus(ctx, tx, account.workspace, env.Created, true, start); err != nil {
-			return err
-		}
+	if line == nil {
+		return issuePaidInvoice
 	}
 	purchased, ok := p.config.prices[line.Pricing.Details.Price]
 	if !ok || purchased.tier == "" {
 		return issueUnknownPrice
 	}
+	account, err := linkAccount(ctx, tx, invoice.Customer, link.Subscription, link.Metadata.Workspace, 0)
+	if err != nil {
+		return err
+	}
+	start, end := time.Unix(line.Period.Start, 0).UTC(), time.Unix(line.Period.End, 0).UTC()
+	if !account.retired && account.quantityUnsupported && account.periodStart != nil && account.periodStart.Equal(start) {
+		return issueQuantity
+	}
+	// A paid event can share a second with cancellation. Reject only if paid
+	// later or if the invoice buys service starting after termination.
+	if account.canceledAt != nil && (time.Unix(env.Created, 0).After(*account.canceledAt) || start.After(*account.canceledAt)) {
+		return issueCanceledInvoice
+	}
 	claimed, err := claimGrant(ctx, tx, account.workspace, invoice.ID, "period", purchased.credits)
 	if err != nil || !claimed {
 		return err
 	}
+	// Record qualifying payment independently of the allocation. A manual
+	// overlap can block credits without undoing the subscription payment.
+	if _, err := tx.Exec(ctx, `INSERT INTO billing_paid_periods (subscription_id,period_start,period_end,tier)
+		VALUES ($1,$2,$3,$4) ON CONFLICT (subscription_id,period_start) DO NOTHING`, link.Subscription, start, end, purchased.tier); err != nil {
+		return err
+	}
+	if !account.retired {
+		if err := recordPaymentStatus(ctx, tx, account.workspace, env.Created, true, start); err != nil {
+			return err
+		}
+		if err := refreshEntitlement(ctx, tx, account.workspace, p.now()); err != nil {
+			return err
+		}
+	}
 	granted, err := ledger.GrantPeriodTx(ctx, tx, account.workspace, start, &ledger.PurchasedPeriod{
-		Tier: purchased.tier, End: time.Unix(line.Period.End, 0).UTC(),
+		SubscriptionID: link.Subscription, Tier: purchased.tier, End: end,
 	})
 	if err != nil {
 		return err
@@ -216,6 +247,9 @@ func paidRecurringLine(invoice stripeInvoice) (*stripeInvoiceLine, error) {
 		if details.Proration == nil || (details.Subscription != "" && details.Subscription != invoice.Parent.Details.Subscription) {
 			return nil, issueAmbiguousLines
 		}
+		if line.Quantity != 1 || (line.QuantityDecimal != nil && !unitDecimal(*line.QuantityDecimal)) {
+			return nil, issueQuantity
+		}
 		if *details.Proration || line.Amount <= 0 {
 			continue
 		}
@@ -225,6 +259,12 @@ func paidRecurringLine(invoice stripeInvoice) (*stripeInvoiceLine, error) {
 		found = &line
 	}
 	return found, nil
+}
+
+// Stripe's integer invoice quantity can truncate fractional units.
+func unitDecimal(value string) bool {
+	whole, fraction, hasPoint := strings.Cut(value, ".")
+	return whole == "1" && (!hasPoint || (fraction != "" && strings.Trim(fraction, "0") == ""))
 }
 
 func claimGrant(ctx context.Context, tx pgx.Tx, workspace, source, kind string, credits int64) (bool, error) {

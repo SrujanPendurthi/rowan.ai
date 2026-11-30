@@ -76,7 +76,7 @@ func paidInvoice(id, workspace, price string, start time.Time) map[string]any {
 
 func recurringLine(price string, start time.Time, proration bool) map[string]any {
 	return map[string]any{
-		"amount": 1700,
+		"amount": 1700, "quantity": 1,
 		"parent": map[string]any{"type": "subscription_item_details", "subscription_item_details": map[string]any{
 			"subscription": subID, "proration": proration,
 		}},
@@ -87,9 +87,9 @@ func recurringLine(price string, start time.Time, proration bool) map[string]any
 
 func subscription(workspace, id, price, status string, start time.Time) map[string]any {
 	return map[string]any{
-		"id": id, "customer": customer, "status": status, "metadata": map[string]any{"rowan_workspace_id": workspace},
+		"id": id, "customer": customer, "status": status, "created": start.Unix(), "metadata": map[string]any{"rowan_workspace_id": workspace},
 		"items": map[string]any{"data": []map[string]any{{
-			"price": map[string]any{"id": price}, "current_period_start": start.Unix(),
+			"price": map[string]any{"id": price}, "quantity": 1, "current_period_start": start.Unix(),
 			"current_period_end": start.AddDate(0, 1, 0).Unix(),
 		}}, "has_more": false},
 	}
@@ -169,11 +169,13 @@ func TestStripePlanChangeAndReverseDeliveryUseInvoicePriceAndPeriod(t *testing.T
 	f.deliver("evt_created", "customer.subscription.created", first, subscription(f.workspace, subID, "price_solo", "active", first), nil)
 	f.deliver("evt_updated", "customer.subscription.updated", change, subscription("", subID, "price_team", "active", first), nil)
 	f.deliver("evt_stale_update", "customer.subscription.updated", first.Add(time.Minute), subscription("", subID, "price_fund", "active", first), nil)
-	billingValue(f, "deal_team", `SELECT tier FROM workspaces WHERE id=$1`, f.workspace)
+	f.tier("solo")
+	billingValue(f, "deal_team", `SELECT subscription_tier FROM billing_accounts`)
 
 	proration := paidInvoice("in_proration", "", "price_team", change)
 	proration["billing_reason"] = "subscription_update"
 	f.deliver("evt_proration", "invoice.paid", change, proration, nil)
+	f.outcome("evt_proration", issuePaidInvoice, true)
 	billingValue(f, 0, `SELECT count(*) FROM billing_grants`)
 	renewal := paidInvoice("in_next", "", "price_team", next)
 	renewal["lines"] = map[string]any{"data": []map[string]any{
@@ -197,14 +199,23 @@ func TestStripePlanChangeAndReverseDeliveryUseInvoicePriceAndPeriod(t *testing.T
 
 func TestStripePlanChangeKeepsAlreadyGrantedCredits(t *testing.T) {
 	f := newBillingFixture(t)
-	start := billingNow.AddDate(0, 0, -14)
+	next := billingNow.Add(-time.Hour)
+	start := next.AddDate(0, -1, 0)
 	change := start.AddDate(0, 0, 7)
 	f.deliver("evt_before_change", "invoice.paid", start, paidInvoice("in_before_change", f.workspace, "price_solo", start), nil)
 	f.deliver("evt_change", "customer.subscription.updated", change, subscription("", subID, "price_team", "active", start), nil)
 	f.deliver("evt_unknown_plan", "customer.subscription.updated", change.Add(time.Minute), subscription("", subID, "price_unknown", "active", start), nil)
 	f.outcome("evt_unknown_plan", issueUnknownPrice, true)
-	billingValue(f, "deal_team", `SELECT tier FROM workspaces WHERE id=$1`, f.workspace)
+	f.tier("solo")
 	billingValue(f, int64(500), `SELECT balance_remaining FROM credit_buckets`)
+
+	renewal := subscription("", subID, "price_team", "active", next)
+	renewal["created"] = start.Unix()
+	f.deliver("evt_renewed", "customer.subscription.updated", next, renewal, nil)
+	f.tier("solo")
+	f.deliver("evt_renewal_paid", "invoice.paid", next, paidInvoice("in_renewal", "", "price_team", next), nil)
+	f.tier("deal_team")
+	billingValue(f, int64(500), `SELECT balance_remaining FROM credit_buckets WHERE bucket_type='rollover'`)
 }
 
 func TestStripeManualAndInvoiceGrantsShareUTCDate(t *testing.T) {
@@ -250,12 +261,12 @@ func TestStripeRejectsIneligibleInvoices(t *testing.T) {
 		{"void", func(o map[string]any) { o["status"] = "void" }, ""},
 		{"uncollectible", func(o map[string]any) { o["status"] = "uncollectible" }, ""},
 		{"not paid", func(o map[string]any) { o["status"] = "open" }, ""},
-		{"zero paid", func(o map[string]any) { o["amount_paid"] = 0 }, ""},
-		{"zero due", func(o map[string]any) { o["amount_due"] = 0 }, ""},
-		{"zero total", func(o map[string]any) { o["total"] = 0 }, ""},
+		{"fractional quantity", func(o map[string]any) { invoiceLine(o)["quantity_decimal"] = "1.5" }, issueQuantity},
+		{"no subscription", func(o map[string]any) { delete(o, "parent") }, issuePaidInvoice},
+		{"zero total", func(o map[string]any) { o["total"] = 0 }, issuePaidInvoice},
 		{"proration only", func(o map[string]any) {
 			o["lines"] = map[string]any{"data": []map[string]any{recurringLine("price_solo", start, true)}}
-		}, ""},
+		}, issuePaidInvoice},
 		{"truncated", func(o map[string]any) { o["lines"].(map[string]any)["has_more"] = true }, issueAmbiguousLines},
 		{"multiple recurring", func(o map[string]any) {
 			o["lines"] = map[string]any{"data": []map[string]any{recurringLine("price_solo", start, false), recurringLine("price_team", start, false)}}
@@ -297,8 +308,8 @@ func TestStripeFlagsWorkspaceAccountAndVersionMismatches(t *testing.T) {
 	f.deliver("evt_customer_mismatch", "invoice.paid", start, badCustomer, nil)
 	f.outcome("evt_customer_mismatch", issueLinkMismatch, true)
 	badSub := subscription(f.workspace, "sub_someone_else", "price_team", "active", start)
-	f.deliver("evt_sub_mismatch", "customer.subscription.created", start, badSub, nil)
-	f.outcome("evt_sub_mismatch", issueLinkMismatch, true)
+	f.deliver("evt_sub_mismatch", "customer.subscription.created", start, badSub, issueReplacementPending)
+	f.outcome("evt_sub_mismatch", issueReplacementPending, false)
 	for i, tc := range []struct {
 		env   map[string]any
 		issue eventIssue
@@ -317,7 +328,7 @@ func TestStripeFlagsWorkspaceAccountAndVersionMismatches(t *testing.T) {
 	}
 	billingValue(f, 1, `SELECT count(*) FROM billing_accounts`)
 	billingValue(f, 0, `SELECT count(*) FROM billing_grants`)
-	for _, issue := range []eventIssue{issueMissingWS, issueLinkMismatch, issueForeignAccount, issueVersion} {
+	for _, issue := range []eventIssue{issueMissingWS, issueLinkMismatch, issueReplacementPending, issueForeignAccount, issueVersion} {
 		if !strings.Contains(alerts.String(), "reason="+string(issue)) {
 			t.Errorf("missing operator warning for %s", issue)
 		}

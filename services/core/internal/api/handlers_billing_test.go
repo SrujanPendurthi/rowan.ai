@@ -280,3 +280,46 @@ func TestBillingWebhookFailureRollsBackAndRetries(t *testing.T) {
 		t.Fatal("billing failure logs were missing or included sensitive data")
 	}
 }
+
+func TestBillingWebhookMissingLinkReturnsRetryable500(t *testing.T) {
+	e := newEnv(t)
+	workspace := e.workspace(ledger.Solo)
+	config, err := billing.ParseProcessorConfig("price_solo=solo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := New(Deps{
+		Pool: e.pool, Now: e.clock, BillingSecrets: []string{fakeWebhookSecret},
+		BillingProcessor: billing.NewProcessor(config, e.clock),
+	})
+	at := testNow.Unix()
+	invoice := fmt.Sprintf(`{"id":"evt_missing_link","type":"invoice.paid","livemode":false,
+		"api_version":"2026-11-18.endive","created":%d,"data":{"object":{
+		"id":"in_missing_link","customer":"cus_link","status":"paid","billing_reason":"subscription_cycle",
+		"amount_paid":1700,"amount_due":1700,"total":1700,
+		"parent":{"type":"subscription_details","subscription_details":{"subscription":"sub_link"}},
+		"lines":{"data":[{"amount":1700,"quantity":1,"parent":{"type":"subscription_item_details",
+		"subscription_item_details":{"subscription":"sub_link","proration":false}},
+		"period":{"start":%d,"end":%d},"pricing":{"type":"price_details","price_details":{"price":"price_solo"}}}]}
+		}}}`, at, at, testNow.AddDate(0, 1, 0).Unix())
+	post := func(body string) *httptest.ResponseRecorder {
+		return webhookRequest(handler, http.MethodPost, "/stripe/webhook", strings.NewReader(body), signWebhook(body, testNow))
+	}
+	wantError(t, post(invoice), 500, "internal")
+	if !scalar[bool](t, e.pool, `SELECT processed_at IS NULL AND error='missing_workspace_link'
+		FROM billing_events WHERE event_id='evt_missing_link'`) {
+		t.Fatal("missing link did not stay pending")
+	}
+	link := fmt.Sprintf(`{"id":"evt_link","type":"checkout.session.completed","livemode":false,
+		"api_version":"2026-11-18.endive","created":%d,"data":{"object":{
+		"id":"cs_test_link","customer":"cus_link","subscription":"sub_link","status":"complete",
+		"mode":"subscription","metadata":{"rowan_workspace_id":%q}}}}`, at, workspace)
+	wantStatus(t, post(link), 200)
+	wantStatus(t, post(invoice), 200)
+	if got := scalar[int](t, e.pool, `SELECT count(*) FROM billing_grants WHERE source_id='in_missing_link'`); got != 1 {
+		t.Fatalf("grants = %d, want 1", got)
+	}
+	if err := ledger.CheckInvariants(t.Context(), e.pool, workspace); err != nil {
+		t.Fatal(err)
+	}
+}

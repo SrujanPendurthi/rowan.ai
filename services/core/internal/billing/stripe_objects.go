@@ -49,6 +49,7 @@ type stripeSubscription struct {
 	ID       string           `json:"id"`
 	Customer string           `json:"customer"`
 	Status   string           `json:"status"`
+	Created  int64            `json:"created"`
 	EndedAt  int64            `json:"ended_at"`
 	Metadata checkoutMetadata `json:"metadata"`
 	Items    struct {
@@ -58,6 +59,7 @@ type stripeSubscription struct {
 }
 
 type stripeSubscriptionItem struct {
+	Quantity    int64          `json:"quantity"`
 	Price       stripePriceRef `json:"price"`
 	PeriodStart int64          `json:"current_period_start"`
 	PeriodEnd   int64          `json:"current_period_end"`
@@ -66,15 +68,13 @@ type stripeSubscriptionItem struct {
 // https://docs.stripe.com/api/invoices/object
 // Since Basil subscription and its metadata snapshot are under parent.
 type stripeInvoice struct {
-	ID         string              `json:"id"`
-	Customer   string              `json:"customer"`
-	Status     string              `json:"status"`
-	Reason     string              `json:"billing_reason"`
-	AmountPaid int64               `json:"amount_paid"`
-	AmountDue  int64               `json:"amount_due"`
-	Total      int64               `json:"total"`
-	Parent     stripeInvoiceParent `json:"parent"`
-	Lines      struct {
+	ID       string              `json:"id"`
+	Customer string              `json:"customer"`
+	Status   string              `json:"status"`
+	Reason   string              `json:"billing_reason"`
+	Total    int64               `json:"total"`
+	Parent   stripeInvoiceParent `json:"parent"`
+	Lines    struct {
 		Data    []stripeInvoiceLine `json:"data"`
 		HasMore bool                `json:"has_more"`
 	} `json:"lines"`
@@ -92,8 +92,10 @@ type stripeInvoiceParent struct {
 // The recurring line's period is the service period. Invoice period_start
 // describes invoice item accrual and is not the service period.
 type stripeInvoiceLine struct {
-	Amount int64 `json:"amount"`
-	Parent struct {
+	Amount          int64   `json:"amount"`
+	Quantity        int64   `json:"quantity"`
+	QuantityDecimal *string `json:"quantity_decimal"`
+	Parent          struct {
 		Type    string `json:"type"`
 		Details struct {
 			Subscription string `json:"subscription"`

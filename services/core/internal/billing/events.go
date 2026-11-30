@@ -138,14 +138,21 @@ func (i *Intake) store(ctx context.Context, event Event, now time.Time) error {
 	return nil
 }
 
+func retryableBillingIssue(issue eventIssue) bool {
+	return issue == issueMissingLink || issue == issueReplacementPending
+}
+
 func (i *Intake) process(ctx context.Context, id string) error {
 	var issue eventIssue
 	var previous string
 	err := db.InTx(ctx, i.pool, func(tx pgx.Tx) error {
 		event := Event{ID: id}
 		// Read the original payload under the lock, including after a crash or retry.
-		err := tx.QueryRow(ctx, `SELECT type, raw_payload, COALESCE(error,'') FROM billing_events
-			WHERE event_id=$1 AND processed_at IS NULL FOR UPDATE`, id).Scan(&event.Type, &event.Payload, &previous)
+		var replacementRetryExpired bool
+		err := tx.QueryRow(ctx, `SELECT type, raw_payload, COALESCE(error,''),
+			COALESCE(replacement_retry_until <= clock_timestamp(),false) FROM billing_events
+			WHERE event_id=$1 AND processed_at IS NULL FOR UPDATE`, id).
+			Scan(&event.Type, &event.Payload, &previous, &replacementRetryExpired)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil // The concurrent winner already committed.
 		}
@@ -155,11 +162,15 @@ func (i *Intake) process(ctx context.Context, id string) error {
 		if err := i.apply(ctx, tx, event); err != nil && !errors.As(err, &issue) {
 			return err
 		}
+		if issue == issueReplacementPending && replacementRetryExpired {
+			issue = issueConcurrentSubscription
+		}
 		_, err = tx.Exec(ctx, `UPDATE billing_events SET
-			processed_at=CASE WHEN $2=$3 THEN NULL ELSE clock_timestamp() END,
+			processed_at=CASE WHEN $3::boolean THEN NULL ELSE clock_timestamp() END,
 			error=NULLIF($2,''),
-			link_retry_at=CASE WHEN $2=$3 THEN COALESCE(link_retry_at,clock_timestamp()) ELSE NULL END
-			WHERE event_id=$1`, id, string(issue), string(issueMissingLink))
+			link_retry_at=CASE WHEN $3 THEN COALESCE(link_retry_at,clock_timestamp()) ELSE NULL END,
+			replacement_retry_until=CASE WHEN $4::boolean THEN COALESCE(replacement_retry_until,clock_timestamp()+interval '7 days') END
+			WHERE event_id=$1`, id, string(issue), retryableBillingIssue(issue), issue == issueReplacementPending)
 		return err
 	})
 	if err == nil {
@@ -171,7 +182,7 @@ func (i *Intake) process(ctx context.Context, id string) error {
 				slog.Warn("billing event needs attention", "reason", issue.Error())
 			}
 		}
-		if issue == issueMissingLink {
+		if retryableBillingIssue(issue) {
 			return issue
 		}
 		return nil
@@ -184,8 +195,8 @@ func (i *Intake) process(ctx context.Context, id string) error {
 	recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer cancel()
 	if _, err := i.pool.Exec(recordCtx, `UPDATE billing_events SET error=$2
-		WHERE event_id=$1 AND processed_at IS NULL AND error IS DISTINCT FROM $3`,
-		id, "processing_failed", string(issueMissingLink)); err != nil {
+		WHERE event_id=$1 AND processed_at IS NULL AND (error IS NULL OR error NOT IN ($3,$4))`,
+		id, "processing_failed", string(issueMissingLink), string(issueReplacementPending)); err != nil {
 		return errRecordEventError
 	}
 	return errProcessEvent
