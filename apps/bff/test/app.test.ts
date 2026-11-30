@@ -48,7 +48,8 @@ test('readiness requires both the database and core and exposes only status', as
     assert.equal(await head.text(), '');
     now += 1000;
   }
-  assert.equal(calls, 3);
+  // A 200 is reused by its HEAD probe. A 503 is not, so its HEAD re-checks core: 1 + 2 + 1.
+  assert.equal(calls, 4);
 
   const closedPool = new pg.Pool();
   await closedPool.end();
