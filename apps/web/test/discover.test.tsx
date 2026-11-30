@@ -54,7 +54,7 @@ test('Buy-Box links to registry discovery before CSV and renders the registry ev
     [discovery]: () => page([company(1, {
       name: 'Acme HVAC', proxy_flag: 'name_match', proxy_label: 'post_sale_proxy', already_enriched: true,
     }), company(2, {
-      proxy_flag: 'own_record', proxy_label: 'post_sale_proxy', source_system: 'sam',
+      city: '', license_type: '', proxy_flag: 'own_record', proxy_label: 'post_sale_proxy', source_system: 'sam',
     })]),
   });
   renderApp(detailPath);
@@ -68,6 +68,7 @@ test('Buy-Box links to registry discovery before CSV and renders the registry ev
     'Post-sale proxy (possible name match)', 'Already enriched']) {
     expect(row.getByText(text)).toBeVisible();
   }
+  expect(screen.getByRole('checkbox', {name: 'Select Company 2 from SAM.gov'})).toBeVisible();
   expect(screen.getByText('Post-sale proxy (registry record)')).toBeVisible();
   expect(screen.getByText('Unverified criteria: Minimum revenue.')).toBeVisible();
   expect(screen.queryByRole('button', {name: 'Load more'})).not.toBeInTheDocument();
@@ -75,25 +76,36 @@ test('Buy-Box links to registry discovery before CSV and renders the registry ev
 
 test('load more preserves selection and sends registry identities and verbatim fields to quote and run', async () => {
   const first = company(1, {name: 'Acme HVAC', state: 'fl'});
-  const second = company(2, {name: 'Bayside HVAC', state: ''});
+  const second = company(2, {name: 'Acme HVAC', city: 'MIAMI', license_type: '0602', state: ''});
   const searches = [page([first], 'next'), page([second])];
+  const nextQuote = deferredResponse();
+  const quotes = [json(quote), nextQuote.response];
+  const run = deferredResponse();
   const calls = fakeApi({
     ...sessionRoutes, [discovery]: () => searches.shift()!,
-    [quoteRoute]: () => json(quote), [runRoute]: () => json(result),
+    [quoteRoute]: () => quotes.shift()!,
+    [runRoute]: () => run.response,
   });
   renderApp(detailPath + '/discover');
-  const acme = await screen.findByRole('checkbox', {name: 'Select Acme HVAC from Florida DBPR'});
+  const acme = await screen.findByRole('checkbox', {name: 'Select Acme HVAC from Florida DBPR (TAMPA, license 0601)'});
   expect(screen.getByRole('button', {name: 'Get quote'})).toBeDisabled();
   fireEvent.click(acme);
   fireEvent.click(screen.getByRole('button', {name: 'Load more'}));
-  const bayside = await screen.findByRole('checkbox', {name: 'Select Bayside HVAC from Florida DBPR'});
+  const miami = await screen.findByRole('checkbox', {name: 'Select Acme HVAC from Florida DBPR (MIAMI, license 0602)'});
   expect(acme).toBeChecked();
-  expect(within(bayside.closest('tr')!).getByText('Unknown')).toBeVisible();
-  fireEvent.click(bayside);
+  expect(within(miami.closest('tr')!).getByText('Unknown')).toBeVisible();
+  fireEvent.click(miami);
   expect(screen.getByText(/2 selected/)).toBeVisible();
   fireEvent.click(screen.getByRole('button', {name: 'Get quote'}));
   fireEvent.click(await screen.findByRole('button', {name: 'Run enrichment'}));
+  const filters = within(screen.getByRole('group', {name: 'Registry filters'}));
+  for (const control of ['SAM.gov', 'City', 'License codes (comma-separated)', 'Post-sale proxies only']) {
+    expect(filters.getByLabelText(control)).toBeDisabled();
+  }
+  expect(filters.getByRole('button', {name: 'Search registry'})).toBeDisabled();
+  run.resolve(json(result));
   await screen.findByRole('heading', {name: 'Run result'});
+  expect(filters.getByRole('button', {name: 'Search registry'})).toBeEnabled();
 
   const expected = [first, second].map(row => ({
     ref: row.registry_id, legal_name: row.name, state: row.state, ids: {registry_id: row.registry_id},
@@ -110,6 +122,11 @@ test('load more preserves selection and sends registry identities and verbatim f
   expect(await sentQuote.json()).toEqual({candidates: expected});
   expect(await sentRun.json()).toEqual({buy_box_id: id, candidates: expected});
   expect(sentRun.headers.get('Idempotency-Key')).toBeTruthy();
+
+  fireEvent.click(screen.getByRole('button', {name: 'Get quote'}));
+  expect(screen.queryByRole('heading', {name: 'Run result'})).not.toBeInTheDocument();
+  nextQuote.resolve(json(quote));
+  await screen.findByRole('heading', {name: 'Quote'});
 });
 
 test('selection stops at 500 and a deselection makes room for another company', async () => {
@@ -127,14 +144,17 @@ test('selection stops at 500 and a deselection makes room for another company', 
   for (let start = 1; start <= 501; start += 50) {
     await screen.findByText('Company ' + start);
     if (start < 501) {
-      fireEvent.click(screen.getByRole('button', {name: 'Select loaded companies'}));
+      if (start < 451) fireEvent.click(screen.getByRole('button', {name: 'Select loaded companies'}));
       fireEvent.click(screen.getByRole('button', {name: 'Load more'}));
     }
   }
+  expect(screen.getByText(/450 selected/)).toBeVisible();
+  fireEvent.click(screen.getByRole('button', {name: 'Select loaded companies'}));
   expect(screen.getByText(/500 selected.*Selection limit reached/)).toBeVisible();
-  const last = screen.getByLabelText('Select Company 501 from Florida DBPR');
+  const last = screen.getByLabelText('Select Company 501 from Florida DBPR (TAMPA, license 0601)');
   expect(last).toBeDisabled();
-  fireEvent.click(screen.getByLabelText('Select Company 1 from Florida DBPR'));
+  expect(last).not.toBeChecked();
+  fireEvent.click(screen.getByLabelText('Select Company 1 from Florida DBPR (TAMPA, license 0601)'));
   expect(last).toBeEnabled();
   fireEvent.click(last);
   fireEvent.click(screen.getByRole('button', {name: 'Get quote'}));
@@ -144,12 +164,13 @@ test('selection stops at 500 and a deselection makes room for another company', 
   expect(candidates.map(row => row.ref)).toEqual(Array.from({length: 500}, (_, offset) => uuid(offset + 2)));
 }, 15000);
 
-test('applying filters announces the reset, ignores old pages and explains empty results', async () => {
+test.each([false, true])('new search ignores obsolete load-more with ignoreAbort=%s', async ignoreAbort => {
   const old = deferredResponse();
-  const responses = [page([company(1)], 'more'), old.response, page([])];
-  const calls = fakeApi({...sessionRoutes, [discovery]: () => responses.shift()!}, {ignoreAbort: true});
+  const current = deferredResponse();
+  const responses = [page([company(1)], 'more'), old.response, current.response];
+  const calls = fakeApi({...sessionRoutes, [discovery]: () => responses.shift()!}, {ignoreAbort});
   renderApp(detailPath + '/discover');
-  const row = await screen.findByRole('checkbox', {name: 'Select Company 1 from Florida DBPR'});
+  const row = await screen.findByRole('checkbox', {name: 'Select Company 1 from Florida DBPR (TAMPA, license 0601)'});
   fireEvent.click(row);
   fireEvent.click(screen.getByRole('button', {name: 'Load more'}));
 
@@ -160,8 +181,11 @@ test('applying filters announces the reset, ignores old pages and explains empty
   expect(row).toBeChecked();
   const search = screen.getByRole('button', {name: 'Search registry'});
   expect(search).toHaveAccessibleDescription('Starting a new search clears your selection.');
-  fireEvent.click(search);
+  await act(async () => { fireEvent.click(search); });
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  expect(screen.getByText('Loading registry companies…')).toBeVisible();
 
+  current.resolve(page([]));
   await screen.findByText(/No companies match the selected registry filters/);
   expect(screen.getByText('Buy-Box filters applied: Allowed states.')).toBeVisible();
   expect(screen.getByRole('button', {name: 'Get quote'})).toBeDisabled();
@@ -172,8 +196,65 @@ test('applying filters announces the reset, ignores old pages and explains empty
     license_types: ['0601', '0602'], proxy_only: true,
   });
   await act(async () => { old.resolve(page([company(2)])); });
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   expect(screen.queryByRole('table', {name: 'Registry companies'})).not.toBeInTheDocument();
   expect(screen.getByText(/No companies match/)).toBeVisible();
+});
+
+test('failed initial search clears loading and failed load more keeps rows and selection', async () => {
+  const initial = deferredResponse();
+  const more = deferredResponse();
+  const responses = [initial.response, page([company(1)], 'next'), more.response];
+  fakeApi({...sessionRoutes, [discovery]: () => responses.shift()!});
+  renderApp(detailPath + '/discover');
+
+  await screen.findByText('Loading registry companies…');
+  initial.resolve(apiError(502, 'core_unavailable', 'Registry search failed'));
+  await screen.findByText('Registry search failed');
+  expect(screen.queryByText('Loading registry companies…')).not.toBeInTheDocument();
+  expect(screen.queryByRole('table', {name: 'Registry companies'})).not.toBeInTheDocument();
+  expect(screen.getByRole('button', {name: 'Get quote'})).toBeDisabled();
+
+  fireEvent.click(screen.getByRole('button', {name: 'Search registry'}));
+  const row = await screen.findByRole('checkbox', {name: 'Select Company 1 from Florida DBPR (TAMPA, license 0601)'});
+  fireEvent.click(row);
+  const loadMore = screen.getByRole('button', {name: 'Load more'});
+  fireEvent.click(loadMore);
+  expect(loadMore).toBeDisabled();
+  expect(screen.getByText('Loading registry companies…')).toBeVisible();
+  more.resolve(apiError(502, 'core_unavailable', 'Load more failed'));
+  await screen.findByText('Load more failed');
+  expect(screen.queryByText('Loading registry companies…')).not.toBeInTheDocument();
+  expect(loadMore).toBeEnabled();
+  expect(row).toBeVisible();
+  expect(row).toBeChecked();
+});
+
+test('reselecting companies in reverse order reuses the unknown run key and body', async () => {
+  const runs = [apiError(502, 'core_unavailable', 'Core unavailable'), json(result)];
+  const calls = fakeApi({
+    ...sessionRoutes, [discovery]: () => page([company(1), company(2)]),
+    [quoteRoute]: () => json(quote), [runRoute]: () => runs.shift()!,
+  });
+  renderApp(detailPath + '/discover');
+  const first = await screen.findByRole('checkbox', {name: 'Select Company 1 from Florida DBPR (TAMPA, license 0601)'});
+  const second = screen.getByRole('checkbox', {name: 'Select Company 2 from Florida DBPR (TAMPA, license 0601)'});
+  const getQuote = screen.getByRole('button', {name: 'Get quote'});
+  fireEvent.click(first);
+  fireEvent.click(second);
+  fireEvent.click(getQuote);
+  fireEvent.click(await screen.findByRole('button', {name: 'Run enrichment'}));
+  await screen.findByText(/run may still be in progress/i);
+
+  for (const row of [first, second, second, first]) fireEvent.click(row);
+  fireEvent.click(getQuote);
+  fireEvent.click(await screen.findByRole('button', {name: 'Retry'}));
+  await screen.findByRole('heading', {name: 'Run result'});
+  const [original, replay] = calls.filter(req => req.url.endsWith('/enrichment/run'));
+  const key = original!.headers.get('Idempotency-Key');
+  expect(key).toBeTruthy();
+  expect(replay!.headers.get('Idempotency-Key')).toBe(key);
+  expect(await replay!.text()).toBe(await original!.text());
 });
 
 test.each([false, true])('busy keeps the selection and key with prior uncertainty %s', async unknown => {
@@ -186,7 +267,7 @@ test.each([false, true])('busy keeps the selection and key with prior uncertaint
     [runRoute]: () => responses.shift()!,
   });
   renderApp(detailPath + '/discover');
-  const row = await screen.findByRole('checkbox', {name: 'Select Company 1 from Florida DBPR'});
+  const row = await screen.findByRole('checkbox', {name: 'Select Company 1 from Florida DBPR (TAMPA, license 0601)'});
   fireEvent.click(row);
   const getQuote = screen.getByRole('button', {name: 'Get quote'});
   fireEvent.click(getQuote);

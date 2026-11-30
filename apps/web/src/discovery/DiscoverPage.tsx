@@ -163,9 +163,10 @@ function RegistryDiscovery({id}: {id: string}) {
               <tbody>{candidates.map(row => {
                 const checked = selected.has(row.registry_id);
                 const source = sources.find(source => source.id === row.source_system)?.label ?? row.source_system;
+                const details = [row.city, row.license_type && `license ${row.license_type}`].filter(Boolean).join(', ');
                 const unverified = row.criteria.filter(criterion => criterion.status === 'UNVERIFIED_LOW_CONFIDENCE');
                 return <tr key={row.registry_id}>
-                  <td><input type="checkbox" aria-label={`Select ${row.name} from ${source}`} checked={checked}
+                  <td><input type="checkbox" aria-label={`Select ${row.name} from ${source}${details ? ` (${details})` : ''}`} checked={checked}
                     disabled={busy || (atLimit && !checked)}
                     onChange={event => changeSelection([row.registry_id], event.target.checked, resetQuote)}/></td>
                   <th scope="row">{row.name}{row.already_enriched && <p>Already enriched</p>}</th>

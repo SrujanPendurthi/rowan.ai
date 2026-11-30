@@ -51,6 +51,21 @@ test('one 401 expires the epoch and later 401s from that epoch only reject their
   expect(handler).toHaveBeenCalledTimes(1);
 });
 
+test('an aborted request that resolves with 401 does not expire the session', async () => {
+  const late = Promise.withResolvers<Response>();
+  const controller = new AbortController();
+  const handler = vi.fn();
+  setUnauthorizedHandler(handler);
+  vi.stubGlobal('fetch', vi.fn().mockReturnValue(late.promise));
+  const request = apiRaw('/v1/credits', {signal: controller.signal});
+  const rejected = expect(request).rejects.toMatchObject({name: 'AbortError'});
+
+  controller.abort();
+  late.resolve(Response.json({error: {code: 'unauthorized', message: 'Expired'}}, {status: 401}));
+  await rejected;
+  expect(handler).not.toHaveBeenCalled();
+});
+
 
 test('a 401 leaves the key available for replay', () => {
   expect(shouldKeepIdempotencyKey(new ApiError(401, 'unauthorized', 'Authentication required'))).toBe(true);

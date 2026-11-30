@@ -41,8 +41,11 @@ export async function apiRaw(path: string, opts: Options = {}): Promise<Response
   try {
     response = await fetch('/api'+path,{method:opts.method ?? 'GET', credentials:'same-origin',headers,signal:opts.signal,
       ...(opts.body !== undefined ? {body:JSON.stringify(opts.body)} : {})});
+  } catch {
     opts.signal?.throwIfAborted();
-  } catch { throw new ApiError(0,'network_error','Network error. Please retry.'); }
+    throw new ApiError(0,'network_error','Network error. Please retry.');
+  }
+  opts.signal?.throwIfAborted();
   // Other in-flight requests belong to an older epoch once this session expires.
   if (response.status === 401 && requestAuthEpoch === authEpoch && path !== '/auth/login' && path !== '/me') {
     advanceAuthEpoch();
@@ -50,7 +53,11 @@ export async function apiRaw(path: string, opts: Options = {}): Promise<Response
   }
   if (!response.ok) {
     let body: unknown;
-    try { body=await response.json(); } catch(error) { return unexpected(error); }
+    try { body=await response.json(); } catch(error) {
+      opts.signal?.throwIfAborted();
+      return unexpected(error);
+    }
+    opts.signal?.throwIfAborted();
     const parsed=ErrorBodySchema.safeParse(body);
     if (!parsed.success) return unexpected(parsed.error);
     throw new ApiError(response.status,parsed.data.error.code,parsed.data.error.message);
@@ -60,7 +67,11 @@ export async function apiRaw(path: string, opts: Options = {}): Promise<Response
 export async function api<T>(path: string, schema: z.ZodType<T>, opts?: Options): Promise<T> {
   const response=await apiRaw(path,opts);
   let body:unknown;
-  try { body=response.status===204 ? undefined : await response.json(); } catch(error) { return unexpected(error); }
+  try { body=response.status===204 ? undefined : await response.json(); } catch(error) {
+    opts?.signal?.throwIfAborted();
+    return unexpected(error);
+  }
+  opts?.signal?.throwIfAborted();
   const parsed=schema.safeParse(body);
   if (!parsed.success) return unexpected(parsed.error);
   return parsed.data;

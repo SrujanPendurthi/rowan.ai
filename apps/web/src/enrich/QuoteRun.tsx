@@ -44,6 +44,7 @@ export function QuoteRun({buyBoxId, getCandidates, quoteDisabled, children}: Pro
 
     inFlight.current = true;
     setBusy(true);
+    setResult(undefined);
     setError(undefined);
     try {
       const quote = await api('/v1/enrichment/quote', QuoteSchema, {method: 'POST', body: {candidates}});
