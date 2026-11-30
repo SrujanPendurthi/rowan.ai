@@ -2,7 +2,9 @@ package billing
 
 import (
 	"errors"
+	"maps"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -21,6 +23,21 @@ type price struct {
 
 type ProcessorConfig struct {
 	prices map[string]price
+}
+
+type Offer struct {
+	PriceID string      `json:"price_id"`
+	Tier    ledger.Tier `json:"tier,omitempty"`
+	Credits int64       `json:"credits"`
+}
+
+func (cfg ProcessorConfig) Offers() []Offer {
+	offers := make([]Offer, 0, len(cfg.prices))
+	for _, id := range slices.Sorted(maps.Keys(cfg.prices)) {
+		p := cfg.prices[id]
+		offers = append(offers, Offer{PriceID: id, Tier: p.tier, Credits: p.credits})
+	}
+	return offers
 }
 
 // ParseProcessorConfig accepts comma-separated price_id=tier or

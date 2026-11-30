@@ -117,7 +117,22 @@ Only one enrichment run per workspace executes at a time. A second run gets `409
 
 ## Billing
 
-Keep retired price IDs in `ROWAN_STRIPE_PRICES` until no unprocessed event references them.
+Billing defaults to off. The billing page still shows your balances and plan. To enable Stripe test mode, set `ROWAN_BILLING=test` on the core and BFF. The core also requires:
+
+| Variable | Purpose |
+|---|---|
+| `ROWAN_STRIPE_SECRET_KEY` | Test-mode secret key with the `sk_test_` prefix |
+| `ROWAN_STRIPE_WEBHOOK_SECRETS` | Comma-separated webhook signing secrets |
+| `ROWAN_STRIPE_PRICES` | Comma-separated `price_id=tier` or `price_id=pack:<credits>` mappings |
+| `ROWAN_WEB_ORIGIN` | Public browser origin used for Stripe return URLs |
+
+Use monthly recurring Prices for tiers and one-time Prices for packs. Configure the test webhook endpoint for API version `2026-11-18.endive` and enable the test customer portal before offering billing.
+
+Local fakes can set `ROWAN_STRIPE_API_BASE_URL` on the core to a loopback origin. Use the matching `VITE_ROWAN_STRIPE_API_BASE_URL` in the web dev server for fake browser redirects.
+
+Keep retired price IDs in `ROWAN_STRIPE_PRICES` until no unprocessed event references them. Configured mappings also populate the offer list.
+
+If checkout reports `billing_customer_needs_review`, reconcile the pending customer creation before retrying. Rowan stops reusing an unresolved customer creation key after 23 hours because Stripe can prune keys after 24 hours.
 
 ## BFF
 

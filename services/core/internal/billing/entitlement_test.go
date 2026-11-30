@@ -411,3 +411,32 @@ func TestStripePaidPeriodBounds(t *testing.T) {
 		})
 	}
 }
+
+func TestStripeSubscriptionCheckoutConfirmsAfterPaidInvoice(t *testing.T) {
+	f := newBillingFixture(t)
+	cfg := f.intake.processor.(*stripeProcessor).config
+	at := billingNow.Add(-time.Hour)
+	get := func() Overview {
+		t.Helper()
+		out, err := ReadOverview(t.Context(), f.pool, cfg, true, f.workspace, "cs_test_billing")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	f.deliver("evt_checkout", "checkout.session.completed", at, checkout(f.workspace, "subscription", "paid"), nil)
+	f.deliver("evt_active", "customer.subscription.created", at, subscription("", subID, "price_team", "active", at), nil)
+	if out := get(); out.CheckoutConfirmed || out.PaidThrough != nil || !out.SubscriptionLive {
+		t.Fatalf("display status without a paid period confirmed checkout: %+v", out)
+	}
+	f.deliver("evt_unrelated", "invoice.paid", at, invoiceForSubscription("in_unrelated", "", secondSub, "price_fund", at), nil)
+	if get().CheckoutConfirmed {
+		t.Fatal("an unrelated paid subscription confirmed checkout")
+	}
+	f.deliver("evt_paid", "invoice.paid", at, paidInvoice("in_checkout", "", "price_team", at), nil)
+	out := get()
+	if !out.CheckoutConfirmed || out.PaidThrough == nil || !out.PaidThrough.Equal(at.AddDate(0, 1, 0)) ||
+		out.Tier != "fund" || out.BaseTier != "solo" {
+		t.Fatalf("wrong paid checkout overview: %+v", out)
+	}
+}

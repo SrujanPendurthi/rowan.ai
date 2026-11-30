@@ -3,7 +3,7 @@ import type { Deps } from './app.ts';
 import { getCookie, PayloadTooLargeError, readBody, sendError } from './http.ts';
 
 const requestHeaders = ['content-type', 'idempotency-key', 'accept'];
-const responseHeaders = ['content-type', 'content-disposition', 'retry-after', 'idempotent-replay', 'www-authenticate', 'x-rowan-redacted-fields'];
+const responseHeaders = ['cache-control', 'content-type', 'content-disposition', 'retry-after', 'idempotent-replay', 'www-authenticate', 'x-rowan-redacted-fields'];
 
 const webhookBodyLimit = 256 * 1024;
 const webhookInFlight = 16;

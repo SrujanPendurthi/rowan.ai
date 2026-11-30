@@ -17,9 +17,8 @@ type stripeEvent struct {
 	} `json:"data"`
 }
 
-// Task 3 must set these keys server-side from the authenticated workspace and
-// allowlisted price. Copy workspace metadata to subscription_data.metadata when
-// creating a subscription Checkout Session. Stripe snapshots it onto invoices.
+// The Checkout client sets these keys from the authenticated workspace and
+// allowlisted price. Stripe snapshots subscription metadata onto invoices.
 // https://docs.stripe.com/metadata#copy-metadata-to-another-object
 type checkoutMetadata struct {
 	Workspace string `json:"rowan_workspace_id"`

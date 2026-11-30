@@ -44,6 +44,23 @@ func billingWebhookSecrets(mode, configured string) []string {
 	return secrets
 }
 
+func loadBillingConfig() ([]string, billing.ProcessorConfig, *billing.Client, error) {
+	config, err := billing.ParseProcessorConfig(os.Getenv("ROWAN_STRIPE_PRICES"))
+	if err != nil {
+		return nil, config, nil, err
+	}
+	mode := os.Getenv("ROWAN_BILLING")
+	if mode != "test" {
+		return nil, config, nil, nil
+	}
+	secrets := billingWebhookSecrets(mode, os.Getenv("ROWAN_STRIPE_WEBHOOK_SECRETS"))
+	if len(secrets) == 0 || len(config.Offers()) == 0 {
+		return nil, config, nil, errors.New("ROWAN_BILLING=test requires ROWAN_STRIPE_WEBHOOK_SECRETS and ROWAN_STRIPE_PRICES")
+	}
+	client, err := billing.NewClient(os.Getenv("ROWAN_STRIPE_SECRET_KEY"), os.Getenv("ROWAN_WEB_ORIGIN"), os.Getenv("ROWAN_STRIPE_API_BASE_URL"))
+	return secrets, config, client, err
+}
+
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -57,13 +74,12 @@ func run(ctx context.Context) error {
 	if dsn == "" {
 		return errors.New("DATABASE_URL is required")
 	}
-	secrets := billingWebhookSecrets(os.Getenv("ROWAN_BILLING"), os.Getenv("ROWAN_STRIPE_WEBHOOK_SECRETS"))
+	secrets, config, billingClient, err := loadBillingConfig()
+	if err != nil {
+		return err
+	}
 	var billingProcessor billing.Processor
-	if len(secrets) > 0 {
-		config, err := billing.ParseProcessorConfig(os.Getenv("ROWAN_STRIPE_PRICES"))
-		if err != nil {
-			return err
-		}
+	if billingClient != nil {
 		billingProcessor = billing.NewProcessor(config, time.Now)
 	}
 	pool, err := db.Open(ctx, dsn)
@@ -105,6 +121,7 @@ func run(ctx context.Context) error {
 		Handler: api.New(api.Deps{
 			Pool: pool, Enrich: svc, ArtifactDir: artifactDir, Now: time.Now,
 			BillingSecrets: secrets, BillingProcessor: billingProcessor,
+			BillingConfig: config, BillingClient: billingClient,
 		}),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,

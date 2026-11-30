@@ -153,3 +153,36 @@ func TestShutdownDrainsEnrichmentAndReplayDoesNotChargeAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestBillingStartupRequiresTestConfiguration(t *testing.T) {
+	valid := map[string]string{
+		"ROWAN_BILLING":                "test",
+		"ROWAN_STRIPE_SECRET_KEY":      "sk_test_fake",
+		"ROWAN_STRIPE_WEBHOOK_SECRETS": "fake_wh",
+		"ROWAN_STRIPE_PRICES":          "price_fake=solo",
+		"ROWAN_WEB_ORIGIN":             "http://localhost:3000",
+		"ROWAN_STRIPE_API_BASE_URL":    "http://127.0.0.1:1",
+	}
+	for k, v := range valid {
+		t.Setenv(k, v)
+	}
+	if secrets, _, client, err := loadBillingConfig(); err != nil || len(secrets) != 1 || client == nil {
+		t.Fatalf("complete test mode config failed: %v", err)
+	}
+	for _, required := range []string{"ROWAN_STRIPE_SECRET_KEY", "ROWAN_STRIPE_WEBHOOK_SECRETS", "ROWAN_STRIPE_PRICES", "ROWAN_WEB_ORIGIN"} {
+		t.Run(required, func(t *testing.T) {
+			t.Setenv(required, "")
+			if _, _, _, err := loadBillingConfig(); err == nil {
+				t.Fatal("missing setting was accepted")
+			}
+		})
+	}
+	t.Setenv("ROWAN_STRIPE_SECRET_KEY", "sk_live_fake")
+	if _, _, _, err := loadBillingConfig(); err == nil {
+		t.Fatal("live secret key was accepted")
+	}
+	t.Setenv("ROWAN_BILLING", "off")
+	if secrets, cfg, client, err := loadBillingConfig(); err != nil || len(secrets) != 0 || len(cfg.Offers()) != 1 || client != nil {
+		t.Fatalf("billing off failed to preserve read-only offers: %v", err)
+	}
+}

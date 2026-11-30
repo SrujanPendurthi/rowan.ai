@@ -413,3 +413,24 @@ test('Stripe webhook limits in-flight forwards and releases slots', { timeout: 5
   for (const response of await admitted) assert.equal(response.status, 200);
   assert.equal((await send()).status, 200);
 });
+
+test('billing uses the generic proxy and retains no-store', async (t) => {
+  const body = '{"url":"https://checkout.stripe.com/c/pay/cs_test_fake"}';
+  const core = await fakeCore(t, 200, body, { 'Cache-Control': 'no-store', 'Content-Type': 'application/json' });
+  const client = await clientFor(t, core.url);
+  const path = '/api/v1/billing/checkout';
+  const payload = { price_id: 'price_team' };
+  const headers = { ...cookie, 'Idempotency-Key': 'billing-retry' };
+  assert.equal((await client.request('POST', path, { headers, body: payload, origin: 'https://untrusted.example' })).status, 403);
+  assert.equal((await client.request('POST', path, { body: payload })).status, 401);
+  const res = await client.request('POST', path, { headers, body: payload });
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('Cache-Control'), 'no-store');
+  assert.equal(await res.text(), body);
+  assert.equal(core.requests.length, 1);
+  const request = core.requests[0]!;
+  assert.equal(request.url, '/v1/billing/checkout');
+  assert.equal(request.headers.authorization, 'Bearer rk_sess_proxy');
+  assert.equal(request.headers['idempotency-key'], 'billing-retry');
+  assert.equal(request.body.toString(), JSON.stringify(payload));
+});

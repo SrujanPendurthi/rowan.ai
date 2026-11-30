@@ -33,7 +33,7 @@ export function Layout() {
     refresh();window.addEventListener('rowan:review',refresh);
     return ()=>{request?.abort();window.removeEventListener('rowan:review',refresh);};
   },[]);
-  return <><header><strong>Rowan</strong><span>{me?.workspace.name}</span><span>Credits: {total ?? '…'}</span><ErrorPanel error={creditsError}/>
+  return <><header><strong>Rowan</strong><span>{me?.workspace.name}</span><Link to="/settings/billing">Credits: {total ?? '…'}</Link><ErrorPanel error={creditsError}/>
     <button onClick={()=>void signOut().catch(setSignOutError)}>Sign out</button>
     <nav><Link to="/buy-boxes">Buy-Boxes</Link><Link to="/review">Review{pending!==undefined ? " ("+pending+")" : ""}</Link><Link to="/exports">Exports</Link><Link to="/settings/keys">API keys</Link></nav><ErrorPanel error={reviewError}/>
   </header><main><ErrorPanel error={signOutError}/><Outlet/></main></>;

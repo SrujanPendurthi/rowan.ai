@@ -34,6 +34,8 @@ type Deps struct {
 	Now              func() time.Time
 	BillingSecrets   []string
 	BillingProcessor billing.Processor
+	BillingConfig    billing.ProcessorConfig
+	BillingClient    *billing.Client
 }
 
 type server struct {
@@ -112,6 +114,9 @@ func New(deps Deps) http.Handler {
 	route("POST /v1/review-queue/{id}/resolve", true, (*server).resolveReview)
 	route("POST /v1/exports", true, (*server).exportCSV)
 	route("GET /v1/credits", false, (*server).credits)
+	route("GET /v1/billing", false, (*server).billingOverview)
+	route("POST /v1/billing/checkout", false, billingMutation((*server).billingCheckout))
+	route("POST /v1/billing/portal", false, billingMutation((*server).billingPortal))
 	webhook := s.billingWebhook()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path, _, _ := strings.Cut(r.RequestURI, "?")

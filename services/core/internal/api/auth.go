@@ -24,6 +24,7 @@ var errUnauthorized = errors.New("unauthorized")
 
 type apiKey struct {
 	ID, WorkspaceID string
+	Kind            string
 	SpendCap        int64
 	RatePerMinute   int
 }
@@ -50,10 +51,10 @@ func (s *server) authenticate(ctx context.Context, r *http.Request, now time.Tim
 		return apiKey{}, errUnauthorized
 	}
 	var k apiKey
-	err := s.Pool.QueryRow(ctx, `SELECT id::text, workspace_id::text, monthly_spend_cap, rate_per_minute
+	err := s.Pool.QueryRow(ctx, `SELECT id::text, workspace_id::text, monthly_spend_cap, rate_per_minute, kind
 		FROM api_keys WHERE key_hash=$1 AND revoked_at IS NULL
 		AND (expires_at IS NULL OR expires_at > $2)`, HashKey(token), now).
-		Scan(&k.ID, &k.WorkspaceID, &k.SpendCap, &k.RatePerMinute)
+		Scan(&k.ID, &k.WorkspaceID, &k.SpendCap, &k.RatePerMinute, &k.Kind)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return apiKey{}, errUnauthorized
 	}

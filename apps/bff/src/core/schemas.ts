@@ -173,3 +173,23 @@ export type Credits = z.infer<typeof CreditsSchema>;
 
 export const BuyBoxListSchema = z.object({ buy_boxes: z.array(BuyBoxSchema) });
 export type BuyBoxList = z.infer<typeof BuyBoxListSchema>;
+
+const BillingTierSchema = z.enum(['solo', 'deal_team', 'fund']);
+export const BillingCheckoutRequestSchema = z.strictObject({ price_id: z.string().regex(/^price_[A-Za-z0-9_]{1,128}$/u) });
+export const BillingPortalRequestSchema = z.strictObject({});
+export const BillingSessionSchema = z.object({ url: z.url() });
+export const BillingOverviewSchema = z.object({
+  enabled: z.boolean(),
+  tier: BillingTierSchema,
+  base_tier: BillingTierSchema,
+  status: z.string().nullable(),
+  renewal_at: z.iso.datetime({ offset: true }).nullable(),
+  paid_through: z.iso.datetime({ offset: true }).nullable(),
+  has_customer: z.boolean(),
+  subscription_live: z.boolean(),
+  checkout_confirmed: z.boolean(),
+  offers: z.array(BillingCheckoutRequestSchema.extend({
+    tier: BillingTierSchema.optional(),
+    credits: z.number().int().positive(),
+  })),
+});

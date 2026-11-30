@@ -1,5 +1,6 @@
 import { ReviewPage } from './review/ReviewPage.tsx';
 import { ExportPage } from './exports/ExportPage.tsx';
+import { BillingPage } from './settings/BillingPage.tsx';
 import { KeysPage } from './settings/KeysPage.tsx';
 import { CompanyPage } from './company/CompanyPage.tsx';
 import { EnrichPage } from './enrich/EnrichPage.tsx';
@@ -23,7 +24,8 @@ export function App() {
       <Route index element={<Navigate to="/buy-boxes" replace/>}/>
       <Route path="/buy-boxes" element={<BuyBoxListPage/>}/><Route path="/buy-boxes/new" element={<BuyBoxFormPage/>}/><Route path="/buy-boxes/:id" element={<BuyBoxDetailPage/>}/>
       <Route path="/buy-boxes/:id/discover" element={<DiscoverPage/>}/>
-      <Route path="/buy-boxes/:id/enrich" element={<EnrichPage/>}/><Route path="/companies/:id" element={<CompanyPage/>}/><Route path="/review" element={<ReviewPage/>}/><Route path="/exports" element={<ExportPage/>}/><Route path="/settings/keys" element={<KeysPage/>}/><Route path="*" element={<h1>Not found</h1>}/>
+      <Route path="/buy-boxes/:id/enrich" element={<EnrichPage/>}/><Route path="/companies/:id" element={<CompanyPage/>}/><Route path="/review" element={<ReviewPage/>}/><Route path="/exports" element={<ExportPage/>}/><Route path="/settings/keys" element={<KeysPage/>}/>
+      <Route path="/settings/billing" element={<BillingPage/>}/><Route path="*" element={<h1>Not found</h1>}/>
     </Route>
   </Routes></AuthProvider>;
 }

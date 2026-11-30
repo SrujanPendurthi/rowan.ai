@@ -78,3 +78,85 @@ func (s *server) billingWebhook() http.HandlerFunc {
 		}
 	}
 }
+
+func (s *server) billingOverview(c *call) (response, error) {
+	ctx, cancel := context.WithTimeout(c.ctx(), 5*time.Second)
+	defer cancel()
+	out, err := billing.ReadOverview(ctx, s.Pool, s.BillingConfig, s.BillingClient != nil,
+		c.key.WorkspaceID, c.r.URL.Query().Get("session_id"))
+	if err != nil {
+		if errors.Is(err, billing.ErrInvalidSessionID) {
+			return response{}, badRequest("invalid checkout session ID")
+		}
+		return response{}, err
+	}
+	resp := jsonResponse(http.StatusOK, out)
+	resp.headers["Cache-Control"] = "no-store"
+	return resp, nil
+}
+
+func billingMutation(h handlerFunc) handlerFunc {
+	return func(s *server, c *call) (response, error) {
+		var resp response
+		switch {
+		case c.key.Kind != "session":
+			resp = errorResponse(403, "browser_session_required", "billing requires a browser session", nil)
+		case s.BillingClient == nil:
+			resp = errorResponse(503, "billing_unavailable", "billing unavailable", nil)
+		case len(c.r.Header.Values("Idempotency-Key")) > 1:
+			resp = mapError(badRequest("send one Idempotency-Key header"))
+		default:
+			resp = s.idempotent(c, h)
+		}
+		resp.headers["Cache-Control"] = "no-store"
+		return resp, nil
+	}
+}
+
+func (s *server) billingCheckout(c *call) (response, error) {
+	var body *struct {
+		PriceID string `json:"price_id"`
+	}
+	if c.decode(&body) != nil || body == nil || body.PriceID == "" {
+		return response{}, badRequest("expected an object with price_id")
+	}
+	ctx, cancel := context.WithTimeout(c.ctx(), 15*time.Second)
+	defer cancel()
+	url, err := s.BillingClient.Checkout(ctx, s.Pool, s.BillingConfig, c.key.WorkspaceID,
+		c.r.Header.Get("Idempotency-Key"), body.PriceID)
+	return billingSessionResponse(url, err)
+}
+
+func (s *server) billingPortal(c *call) (response, error) {
+	var body *struct{}
+	if c.decode(&body) != nil || body == nil {
+		return response{}, badRequest("expected an empty object")
+	}
+	ctx, cancel := context.WithTimeout(c.ctx(), 15*time.Second)
+	defer cancel()
+	url, err := s.BillingClient.Portal(ctx, s.Pool, c.key.WorkspaceID, c.r.Header.Get("Idempotency-Key"))
+	return billingSessionResponse(url, err)
+}
+
+func billingSessionResponse(url string, err error) (response, error) {
+	switch {
+	case err == nil:
+		return jsonResponse(http.StatusOK, map[string]string{"url": url}), nil
+	case errors.Is(err, billing.ErrUnknownPrice):
+		return errorResponse(400, "unknown_billing_price", "price is not configured", nil), nil
+	case errors.Is(err, billing.ErrLiveSubscription):
+		resp := errorResponse(409, "billing_subscription_exists", "Manage the existing subscription in the billing portal.", nil)
+		resp.transient = true
+		return resp, nil
+	case errors.Is(err, billing.ErrNoCustomer):
+		resp := errorResponse(409, "billing_customer_missing", "Start a checkout before opening the billing portal.", nil)
+		resp.transient = true
+		return resp, nil
+	case errors.Is(err, billing.ErrCustomerRecovery):
+		return errorResponse(503, "billing_customer_needs_review", "Billing setup needs operator review.", nil), nil
+	case errors.Is(err, billing.ErrStripeUnavailable):
+		return errorResponse(502, "billing_provider_unavailable", "Stripe request failed. Please retry.", nil), nil
+	default:
+		return response{}, err
+	}
+}
