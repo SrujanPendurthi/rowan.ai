@@ -297,28 +297,51 @@ func TestRunCandidateCap400(t *testing.T) {
 	wantError(t, e.do("POST", "/v1/enrichment/quote", token, "", cand{"candidates": big}), 400, "invalid_request")
 }
 
-func TestIdempotentStoresResponseAfterHandlerDeadline(t *testing.T) {
+func TestIdempotentClaimAndCleanupDeadlines(t *testing.T) {
 	e := newEnv(t)
 	ws := e.workspace(ledger.Solo)
-	s := &server{Deps: Deps{Pool: e.pool}}
-	newCall := func() *call {
+	var claimDeadline time.Time
+	pool := tracedPool(t, e.pool.Config(), queryTrace{start: func(ctx context.Context, sql string) {
+		if strings.HasPrefix(sql, "INSERT INTO idempotency_records") {
+			claimDeadline, _ = ctx.Deadline()
+		}
+	}})
+	s := &server{Deps: Deps{Pool: pool}}
+	newCall := func(key string) *call {
 		req := httptest.NewRequest("POST", "/v1/enrichment/run", nil)
-		req.Header.Set("Idempotency-Key", "late")
+		req.Header.Set("Idempotency-Key", key)
 		return &call{r: req, key: apiKey{WorkspaceID: ws}, now: e.clock()}
+	}
+	run := func(c *call, result response) (response, error) {
+		deadline, ok := c.ctx().Deadline()
+		if !ok || !deadline.Equal(claimDeadline) {
+			t.Fatalf("claim deadline = %v, handler deadline = %v", claimDeadline, deadline)
+		}
+		expired, cancel := context.WithTimeout(c.ctx(), 0)
+		defer cancel()
+		c.r = c.r.WithContext(expired)
+		return result, nil
 	}
 	calls := 0
 	h := func(_ *server, c *call) (response, error) {
 		calls++
-		// Simulate a handler that settled after its request deadline.
-		expired, cancel := context.WithTimeout(c.ctx(), 0)
-		defer cancel()
-		c.r = c.r.WithContext(expired)
-		return jsonResponse(200, map[string]string{"status": "completed"}), nil
+		return run(c, jsonResponse(200, map[string]string{"status": "completed"}))
 	}
-	first := s.idempotent(newCall(), h)
-	replay := s.idempotent(newCall(), h)
+	start := time.Now()
+	first := s.idempotent(newCall("late"), h)
+	if claimDeadline.Before(start.Add(handlerTimeout)) || claimDeadline.After(time.Now().Add(handlerTimeout)) {
+		t.Fatalf("claim deadline = %v, want %v from claim start", claimDeadline, handlerTimeout)
+	}
+	replay := s.idempotent(newCall("late"), h)
 	if first.status != 200 || replay.status != 200 || replay.headers["Idempotent-Replay"] != "true" ||
 		string(first.body) != string(replay.body) || calls != 1 {
 		t.Fatalf("first=%+v replay=%+v handler calls=%d", first, replay, calls)
+	}
+	failed := s.idempotent(newCall("retry"), func(_ *server, c *call) (response, error) {
+		return run(c, errorResponse(503, "unavailable", "try again", nil))
+	})
+	retry := s.idempotent(newCall("retry"), h)
+	if failed.status != 503 || retry.status != 200 || calls != 2 {
+		t.Fatalf("failed=%+v retry=%+v handler calls=%d", failed, retry, calls)
 	}
 }

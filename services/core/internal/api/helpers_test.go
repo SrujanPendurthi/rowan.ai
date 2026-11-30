@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/time/rate"
 
@@ -220,3 +221,32 @@ func (e *env) available(ws string) int64 {
 }
 
 func wrapf(err error) error { return fmt.Errorf("op: %w", err) }
+
+type queryTrace struct {
+	start func(context.Context, string)
+	end   func(error)
+}
+
+func (tr queryTrace) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	if tr.start != nil {
+		tr.start(ctx, data.SQL)
+	}
+	return ctx
+}
+
+func (tr queryTrace) TraceQueryEnd(_ context.Context, _ *pgx.Conn, data pgx.TraceQueryEndData) {
+	if tr.end != nil {
+		tr.end(data.Err)
+	}
+}
+
+func tracedPool(t *testing.T, config *pgxpool.Config, trace queryTrace) *pgxpool.Pool {
+	t.Helper()
+	config.ConnConfig.Tracer = trace
+	pool, err := pgxpool.NewWithConfig(t.Context(), config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	return pool
+}

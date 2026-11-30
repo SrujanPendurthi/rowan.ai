@@ -3,12 +3,15 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"rowan.ai/rowan/services/core/internal/evaluate"
 	"rowan.ai/rowan/services/core/internal/ledger"
@@ -88,14 +91,16 @@ func TestDiscoveryCandidatesApplyOnlyCitedFilters(t *testing.T) {
 	ws := e.workspace(ledger.Solo)
 	_, token := e.key(ws, 1000, 100)
 	box := discoveryBuyBox(t, e, token, "box", cand{
-		"states_in": []string{" fl ", "TX"}, "exclude_states": []string{"tx"},
+		"states_in": []string{" fl ", "FL", "gA", "TX"}, "exclude_states": []string{"tx"},
 		"naics_in": []string{"23"}, "exclude_naics": []string{"236"}, "revenue_min_cents": 100,
 	})
-	sam := discoveryEntity("sam", "Acme HVAC LLC", "FL", "TAMPA", "238220", "")
+	sam := discoveryEntity("sam", "Acme HVAC LLC", "fl", "TAMPA", "238220", "")
 	loadDiscoveryEntities(t, e, sam,
 		discoveryEntity("fl_dbpr", "Acme HVAC LLC", "FL", "TAMPA", "", "0601"),
 		discoveryEntity("fl_dbpr", "Bayside HVAC LLC", "FL", "ORLANDO", "", "0601"),
 		discoveryEntity("fl_dbpr", "Coastal Roofing LLC", "FL", "TAMPA", "", "0602"),
+		discoveryEntity("fl_dbpr", "Georgia HVAC LLC", "GA", "", "", "0601"),
+		discoveryEntity("fl_dbpr", "Unknown State LLC", "", "", "", "0601"),
 		discoveryEntity("fl_sunbiz", "Delta Corp", "FL", "MIAMI", "", ""),
 		discoveryEntity("sam", "Excluded Industry LLC", "FL", "TAMPA", "236115", ""),
 		discoveryEntity("sam", "Wrong Industry LLC", "FL", "TAMPA", "541111", ""),
@@ -109,20 +114,21 @@ func TestDiscoveryCandidatesApplyOnlyCitedFilters(t *testing.T) {
 		t.Fatal(err)
 	}
 	page := discoveryPage(t, e, token, cand{"buy_box_id": box})
-	if page.BuyBoxID != box || len(page.Candidates) != 4 || page.NextCursor != nil ||
+	if page.BuyBoxID != box || len(page.Candidates) != 6 || page.NextCursor != nil ||
 		!slices.Equal(page.FilteredBy, []string{"naics_in", "exclude_naics", "states_in", "exclude_states"}) ||
-		!slices.Equal(page.Unverified, []string{"naics_in", "exclude_naics", "revenue_min_cents"}) {
+		!slices.Equal(page.Unverified, []string{"naics_in", "exclude_naics", "states_in", "exclude_states", "revenue_min_cents"}) {
 		t.Fatalf("unexpected discovery page: %+v", page)
 	}
 	for _, c := range page.Candidates {
 		if !validUUID(c.RegistryID) || c.DataQualityStatus != quality.VerifiedFiling || c.Fit != evaluate.FitPartialUnverified ||
-			c.AlreadyEnriched != (c.SourceSystem == "sam") || len(c.Criteria) != 5 {
+			c.AlreadyEnriched != (c.SourceSystem == "sam") || (c.SourceSystem == "sam" && c.State != "fl") || len(c.Criteria) != 5 {
 			t.Fatalf("unexpected candidate: %+v", c)
 		}
 		for _, criterion := range c.Criteria {
 			wantStatus, wantQuality := evaluate.StatusMet, quality.VerifiedFiling
 			if criterion.Criterion == "revenue_min_cents" ||
-				(c.SourceSystem == "fl_dbpr" && strings.Contains(criterion.Criterion, "naics")) {
+				(c.SourceSystem == "fl_dbpr" && strings.Contains(criterion.Criterion, "naics")) ||
+				(c.State == "" && strings.Contains(criterion.Criterion, "states")) {
 				wantStatus, wantQuality = evaluate.StatusUnverified, quality.Missing
 			}
 			if criterion.Status != wantStatus || criterion.DataQualityStatus != wantQuality {
@@ -134,6 +140,18 @@ func TestDiscoveryCandidatesApplyOnlyCitedFilters(t *testing.T) {
 	if len(short.Candidates) != 2 || short.NextCursor == nil || short.Candidates[0].Name != "Acme HVAC LLC" ||
 		short.Candidates[1].Name != "Acme HVAC LLC" {
 		t.Fatalf("legacy state filtering left a gap in the page: %+v", short)
+	}
+	tail := discoveryPage(t, e, token, cand{"buy_box_id": box, "cursor": *short.NextCursor})
+	if !slices.EqualFunc(tail.Candidates, page.Candidates[2:], func(a, b registry.SearchCandidate) bool {
+		return a.RegistryID == b.RegistryID
+	}) || tail.NextCursor != nil {
+		t.Fatalf("paging across indexed state branches: %+v", tail)
+	}
+	dbpr := discoveryPage(t, e, token, cand{"buy_box_id": box, "sources": []string{"fl_dbpr"}})
+	if len(dbpr.Candidates) != 5 ||
+		!slices.Equal(dbpr.FilteredBy, []string{"states_in", "exclude_states"}) ||
+		!slices.Equal(dbpr.Unverified, page.Unverified) {
+		t.Fatalf("DBPR-only search must retain rows without NAICS: %+v", dbpr)
 	}
 	filtered := discoveryPage(t, e, token, cand{"buy_box_id": box, "city": " tampa ", "license_types": []string{"0601"}})
 	if len(filtered.Candidates) != 1 || filtered.Candidates[0].SourceSystem != "fl_dbpr" ||
@@ -278,6 +296,7 @@ func TestDiscoveryCandidatesValidatesBounds(t *testing.T) {
 	for _, req := range []cand{
 		{"limit": 0}, {"limit": 101}, {"sources": []string{"sam", "sam", "sam", "sam"}},
 		{"sources": []string{"unknown"}}, {"license_types": slices.Repeat([]string{"0601"}, 51)},
+		{"license_types": []string{strings.Repeat("a", 65)}}, {"cursor": strings.Repeat("a", 4097)},
 		{"city": strings.Repeat("a", 101)}, {"city": "a\x00b"},
 	} {
 		req["buy_box_id"] = box
@@ -307,5 +326,34 @@ func TestDiscoveryCandidatesMapsDeadlineTo503(t *testing.T) {
 	result, err := s.discoveryCandidates(&call{r: req, body: body, key: apiKey{WorkspaceID: ws}, now: testNow})
 	if err != nil || result.status != 503 || !strings.Contains(string(result.body), `"code":"search_timeout"`) {
 		t.Fatalf("expired search: response=%+v, err=%v", result, err)
+	}
+}
+
+func TestDiscoveryCandidatesMapsStatementTimeoutTo503(t *testing.T) {
+	e := newEnv(t)
+	ws := e.workspace(ledger.Solo)
+	lock, err := e.pool.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Rollback(context.Background())
+	if _, err := lock.Exec(t.Context(), "LOCK TABLE buy_boxes IN ACCESS EXCLUSIVE MODE"); err != nil {
+		t.Fatal(err)
+	}
+	config := e.pool.Config()
+	config.ConnConfig.RuntimeParams["statement_timeout"] = "100ms"
+	var canceledByStatementTimeout bool
+	pool := tracedPool(t, config, queryTrace{end: func(err error) {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "57014" && strings.Contains(pgErr.Message, "statement timeout") {
+			canceledByStatementTimeout = true
+		}
+	}})
+	s := &server{Deps: Deps{Pool: pool}}
+	req := httptest.NewRequest("POST", candidatesPath, nil).WithContext(t.Context())
+	body := []byte(fmt.Sprintf(`{"buy_box_id":%q}`, ws))
+	result, err := s.discoveryCandidates(&call{r: req, body: body, key: apiKey{WorkspaceID: ws}, now: testNow})
+	if !canceledByStatementTimeout || err != nil || result.status != 503 || !strings.Contains(string(result.body), `"code":"search_timeout"`) {
+		t.Fatalf("statement timeout observed=%v, response=%+v, err=%v", canceledByStatementTimeout, result, err)
 	}
 }

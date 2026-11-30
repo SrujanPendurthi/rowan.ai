@@ -167,7 +167,11 @@ func Search(ctx context.Context, pool *pgxpool.Pool, p SearchParams) (SearchPage
 		if _, err := tx.Exec(ctx, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, "SET LOCAL statement_timeout = '5s'"); err != nil {
+		// Keep a tighter connection-level timeout if one is configured. The
+		// pg_settings value for statement_timeout is in milliseconds.
+		if _, err := tx.Exec(ctx, `SELECT set_config('statement_timeout',
+			LEAST(COALESCE(NULLIF(setting::int, 0), $1::int), $1)::text, true)
+			FROM pg_settings WHERE name = 'statement_timeout'`, int32(searchTimeout.Milliseconds())); err != nil {
 			return err
 		}
 		var raw json.RawMessage
@@ -321,37 +325,30 @@ func candidateQuery(p SearchParams, criteria evaluate.Criteria, cursor searchCur
 		filter += ` AND (e.legal_name, e.public_id) > ($5::text, $6::uuid)`
 	}
 
-	// State is projected from the same fact we cite. Push down only unambiguous
-	// ASCII states and keep any row without a verified usable projection.
-	const projectedState = `e.state COLLATE "C" ~ '^[A-Za-z]{2}$' AND e.entity #>> '{facts,State}' = e.state`
+	excludedStates := make([]string, len(criteria.ExcludeStates))
+	for i, value := range criteria.ExcludeStates {
+		excludedStates[i] = strings.ToUpper(strings.TrimSpace(value))
+	}
+	if len(criteria.StatesIn) == 0 && len(excludedStates) > 0 {
+		args = append(args, excludedStates)
+		filter += fmt.Sprintf(" AND (e.eval_state IS NULL OR e.eval_state <> ALL($%d::text[]))", len(args))
+	}
 	for _, check := range []struct {
 		values  []string
 		exclude bool
-		sql     string
-		state   bool
 	}{
-		{criteria.StatesIn, false, `upper(e.state COLLATE "C") = ANY($%d::text[])`, true},
-		{criteria.ExcludeStates, true, `upper(e.state COLLATE "C") = ANY($%d::text[])`, true},
-		{criteria.NAICSIn, false, `EXISTS (SELECT 1 FROM unnest($%d::text[]) AS codes(prefix) WHERE starts_with(e.naics, prefix))`, false},
-		{criteria.ExcludeNAICS, true, `EXISTS (SELECT 1 FROM unnest($%d::text[]) AS codes(prefix) WHERE starts_with(e.naics, prefix))`, false},
+		{criteria.NAICSIn, false},
+		{criteria.ExcludeNAICS, true},
 	} {
 		if len(check.values) == 0 {
 			continue
 		}
-		known := "e.naics IS NOT NULL"
-		if check.state {
-			known = projectedState
-			check.values = slices.Clone(check.values)
-			for i, value := range check.values {
-				check.values[i] = strings.ToUpper(strings.TrimSpace(value))
-			}
-		}
 		args = append(args, check.values)
-		pass := fmt.Sprintf(check.sql, len(args))
+		pass := fmt.Sprintf(`EXISTS (SELECT 1 FROM unnest($%d::text[]) AS codes(prefix) WHERE starts_with(e.naics, prefix))`, len(args))
 		if check.exclude {
 			pass = "NOT (" + pass + ")"
 		}
-		filter += " AND ((" + known + ") IS NOT TRUE OR (" + pass + "))"
+		filter += " AND (e.naics IS NULL OR " + pass + ")"
 	}
 
 	var with, join string
@@ -370,9 +367,32 @@ func candidateQuery(p SearchParams, criteria evaluate.Criteria, cursor searchCur
 		join = " JOIN proxy_candidates USING (public_id)"
 	}
 
+	const columns = `e.public_id, e.legal_name, e.city, e.state, e.source_system,
+		e.license_type, e.entity, e.file_name, e.loaded_at`
+	const order = " ORDER BY e.legal_name, e.public_id LIMIT $4"
+	from := " FROM registry_entities e" + join + " WHERE " + filter
+	if len(criteria.StatesIn) > 0 {
+		// Each branch can read its page in index order. The global top N can
+		// use at most N rows from each branch, including the unprojected rows.
+		branch := "(SELECT " + columns + from + " AND "
+		scans := []string{branch + "e.eval_state IS NULL" + order + ")"}
+		skip := make(map[string]bool, len(excludedStates))
+		for _, state := range excludedStates {
+			skip[state] = true
+		}
+		for _, value := range criteria.StatesIn {
+			state := strings.ToUpper(strings.TrimSpace(value))
+			if len(state) != 2 || state[0] < 'A' || state[0] > 'Z' || state[1] < 'A' || state[1] > 'Z' || skip[state] {
+				continue
+			}
+			skip[state] = true
+			args = append(args, state)
+			scans = append(scans, branch+fmt.Sprintf("e.eval_state = $%d::text", len(args))+order+")")
+		}
+		from = " FROM (" + strings.Join(scans, " UNION ALL ") + ") e"
+	}
 	return with + `SELECT e.public_id::text, e.legal_name, COALESCE(e.city,''), e.state, e.source_system,
-		COALESCE(e.license_type,''), e.entity, e.file_name, e.loaded_at
-		FROM registry_entities e` + join + " WHERE " + filter + " ORDER BY e.legal_name, e.public_id LIMIT $4", args
+		COALESCE(e.license_type,''), e.entity, e.file_name, e.loaded_at` + from + order, args
 }
 
 func setCandidateFlags(ctx context.Context, tx pgx.Tx, candidates []SearchCandidate, workspaceID string, start, end time.Time) error {
