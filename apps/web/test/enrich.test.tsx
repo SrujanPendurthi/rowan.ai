@@ -1,6 +1,8 @@
-import {expect,test} from 'vitest';
-import {screen,fireEvent,waitFor} from '@testing-library/react';
-import {fakeApi,renderApp,json,sessionRoutes} from './fakeApi.ts';
+import {expect,test,vi} from 'vitest';
+import {screen,fireEvent,waitFor,render} from '@testing-library/react';
+import {Link,MemoryRouter,Route,Routes} from 'react-router';
+import {EnrichPage} from '../src/enrich/EnrichPage.tsx';
+import {fakeApi,renderApp,json,apiError,sessionRoutes} from './fakeApi.ts';
 const id='00000000-0000-4000-8000-000000000010';
 const quote={candidate_count:2,already_enriched:0,billable:2,credits_required:2,credits_available:100,shortfall:0,overage_estimate_cents:0};
 const result={run_id:id,reservation_id:id,hits:1,zero_hits:0,failed:0,cached:0,unprocessed:1,status:'partial',credits_committed:1,credits_refunded:1,companies:[id]};
@@ -28,6 +30,107 @@ test('double click sends one run; partial refund copy and credits refresh',async
  finish!(json(result));
  await screen.findByText('Some lookups did not finish; unused credits were refunded.');
  await waitFor(()=>expect(calls.filter(c=>c.url.endsWith('/credits'))).toHaveLength(2));
+ expect(calls.filter(c=>c.url.endsWith('/review-queue'))).toHaveLength(2);
+});
+
+test.each([
+ ['409 request in progress', () => apiError(409, 'request_in_progress', 'Still running')],
+ ['502 from the proxy', () => apiError(502, 'core_unavailable', 'Core unavailable')],
+ ['unexpected response', () => json({invalid: true})],
+] as const)('%s retains candidates and the key even after available credits drop', async (label, firstResponse) => {
+ if (label === 'unexpected response') vi.spyOn(console, 'error').mockImplementation(() => {});
+ let attempts = 0;
+ const calls = fakeApi({...sessionRoutes,
+  'GET /api/v1/credits': () => json({available: {rollover: 0, included: 0, topup: attempts ? 0 : 100}, total: attempts ? 0 : 100, month_to_date: {spent: 0, cap: 100}}),
+  'POST /api/v1/enrichment/quote': () => json(quote),
+  'POST /api/v1/enrichment/run': () => ++attempts === 1 ? firstResponse() : json(result),
+ });
+ renderApp('/buy-boxes/' + id + '/enrich');
+ await getQuote();
+ fireEvent.click(screen.getByRole('button', {name: 'Run enrichment'}));
+ const retry = await screen.findByRole('button', {name: 'Retry'});
+ expect(screen.getByText(/run may still be in progress/i)).toHaveTextContent(/retrying will not charge you twice/i);
+ expect(screen.getByRole('button', {name: 'Get quote'})).toBeDisabled();
+ await screen.findByText('Credits: 0');
+ expect(retry).toBeEnabled();
+ fireEvent.click(retry);
+ await screen.findByRole('heading', {name: 'Run result'});
+ const [first, second] = calls.filter(c => c.url.endsWith('/enrichment/run'));
+ expect(first!.headers.get('Idempotency-Key')).toBeTruthy();
+ expect(second!.headers.get('Idempotency-Key')).toBe(first!.headers.get('Idempotency-Key'));
+ expect(await second!.text()).toBe(await first!.text());
+});
+
+test.each([
+ [402, 'insufficient_credits'],
+ [409, 'idempotency_key_reuse'],
+ [429, 'rate_limited'],
+] as const)('%s %s clears the run key', async (status, code) => {
+ let attempts = 0;
+ const calls = fakeApi({...sessionRoutes,
+  'POST /api/v1/enrichment/quote': () => json(quote),
+  'POST /api/v1/enrichment/run': () => attempts++ === 0 ? apiError(status, code, 'Run rejected') : json(result),
+ });
+ renderApp('/buy-boxes/' + id + '/enrich');
+ await getQuote();
+ fireEvent.click(screen.getByRole('button', {name: 'Run enrichment'}));
+ await screen.findByText('Run rejected');
+ fireEvent.click(screen.getByRole('button', {name: 'Run enrichment'}));
+ await screen.findByRole('heading', {name: 'Run result'});
+ const keys = calls.filter(c => c.url.endsWith('/enrichment/run')).map(c => c.headers.get('Idempotency-Key'));
+ expect(keys).toHaveLength(2);
+ expect(keys[0]).toBeTruthy();
+ expect(keys[1]).toBeTruthy();
+ expect(keys[1]).not.toBe(keys[0]);
+});
+
+test('editing candidates after an unknown outcome starts a new run with a new key', async () => {
+ let attempts = 0;
+ const calls = fakeApi({...sessionRoutes,
+  'POST /api/v1/enrichment/quote': () => json(quote),
+  'POST /api/v1/enrichment/run': () => attempts++ === 0 ? apiError(502, 'core_unavailable', 'Core unavailable') : json(result),
+ });
+ renderApp('/buy-boxes/' + id + '/enrich');
+ await getQuote();
+ fireEvent.click(screen.getByRole('button', {name: 'Run enrichment'}));
+ await screen.findByRole('button', {name: 'Retry'});
+ fireEvent.change(screen.getByLabelText('Candidates CSV'), {target: {value: 'legal_name,state\nNew,FL'}});
+ expect(screen.queryByRole('button', {name: 'Retry'})).not.toBeInTheDocument();
+ fireEvent.click(screen.getByRole('button', {name: 'Get quote'}));
+ fireEvent.click(await screen.findByRole('button', {name: 'Run enrichment'}));
+ await screen.findByRole('heading', {name: 'Run result'});
+ const [first, second] = calls.filter(c => c.url.endsWith('/enrichment/run'));
+ expect(second!.headers.get('Idempotency-Key')).toBeTruthy();
+ expect(second!.headers.get('Idempotency-Key')).not.toBe(first!.headers.get('Idempotency-Key'));
+ expect(await second!.json()).toMatchObject({candidates: [{legal_name: 'New', state: 'FL'}]});
+});
+
+test('navigating between enrichment forms cannot reuse a pending key for another Buy-Box', async () => {
+ const other = '00000000-0000-4000-8000-000000000011';
+ let attempts = 0;
+ const calls = fakeApi({
+  'POST /api/v1/enrichment/quote': () => json(quote),
+  'POST /api/v1/enrichment/run': () => {
+   if (attempts++ === 0) throw new TypeError('offline');
+   return json(result);
+  },
+ });
+ render(<MemoryRouter initialEntries={['/buy-boxes/' + id + '/enrich']}>
+  <Link to={'/buy-boxes/' + other + '/enrich'}>Other Buy-Box</Link>
+  <Routes><Route path="/buy-boxes/:id/enrich" element={<EnrichPage/>}/></Routes>
+ </MemoryRouter>);
+ await getQuote();
+ fireEvent.click(screen.getByRole('button', {name: 'Run enrichment'}));
+ await screen.findByRole('button', {name: 'Retry'});
+ fireEvent.click(screen.getByRole('link', {name: 'Other Buy-Box'}));
+ expect(screen.queryByRole('button', {name: 'Retry'})).not.toBeInTheDocument();
+ await getQuote();
+ fireEvent.click(screen.getByRole('button', {name: 'Run enrichment'}));
+ await screen.findByRole('heading', {name: 'Run result'});
+ const [first, second] = calls.filter(c => c.url.endsWith('/enrichment/run'));
+ expect(second!.headers.get('Idempotency-Key')).toBeTruthy();
+ expect(second!.headers.get('Idempotency-Key')).not.toBe(first!.headers.get('Idempotency-Key'));
+ expect(await second!.json()).toMatchObject({buy_box_id: other});
 });
 test('network retry reuses key; editing after completion creates new key',async()=>{
  let attempts=0;

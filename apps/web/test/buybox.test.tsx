@@ -1,6 +1,6 @@
 import { expect,test } from 'vitest';
 import { screen,fireEvent,waitFor,act } from '@testing-library/react';
-import { fakeApi,renderApp,json,sessionRoutes } from './fakeApi.ts';
+import { fakeApi,renderApp,json,apiError,sessionRoutes } from './fakeApi.ts';
 const id='00000000-0000-4000-8000-000000000010';
 export const box={id,name:'FL trades',criteria:{},thesis_notes:'Research',created_at:'2026-11-21T00:00:00Z',updated_at:'2026-11-21T00:00:00Z'};
 test('list renders names in server order',async()=>{
@@ -34,6 +34,22 @@ test('validation blocks request',async()=>{
  fireEvent.click(screen.getByRole('button',{name:'Create Buy-Box'}));
  await screen.findByText(/Use two-letter/);
  expect(calls.some(c=>c.method==='POST')).toBe(false);
+});
+test('create retries a 502 with the same key and clears the key on a 400', async () => {
+ const responses = [apiError(502, 'core_unavailable', 'Core unavailable'),
+  apiError(400, 'invalid_request', 'Invalid Buy-Box'), apiError(400, 'invalid_request', 'Still invalid')];
+ const calls = fakeApi({...sessionRoutes, 'POST /api/v1/buy-boxes': () => responses.shift()!});
+ renderApp('/buy-boxes/new');
+ fireEvent.change(await screen.findByLabelText('Name'), {target: {value: 'FL trades'}});
+ for (const message of ['Core unavailable', 'Invalid Buy-Box', 'Still invalid']) {
+  fireEvent.click(screen.getByRole('button', {name: 'Create Buy-Box'}));
+  await screen.findByText(message);
+ }
+ const keys = calls.filter(c => c.method === 'POST').map(c => c.headers.get('Idempotency-Key'));
+ expect(keys[0]).toBeTruthy();
+ expect(keys[1]).toBe(keys[0]);
+ expect(keys[2]).toBeTruthy();
+ expect(keys[2]).not.toBe(keys[1]);
 });
 test('detail shows unverified badge and filter re-queries discovery',async()=>{
  const calls=fakeApi({...sessionRoutes,['GET /api/v1/buy-boxes/'+id]:()=>json(box),

@@ -1,8 +1,7 @@
 import {useEffect,useRef,useState} from 'react';
 import {useSearchParams} from 'react-router';
-import {z} from 'zod';
 import {BuyBoxListSchema,type BuyBoxList} from '../../../bff/src/core/schemas.ts';
-import {api,apiRaw,ApiError} from '../api/client.ts';
+import {api,apiRaw,readResponseText,shouldKeepIdempotencyKey} from '../api/client.ts';
 import {ErrorPanel} from '../ui/ErrorPanel.tsx';
 const allowed=['legal_name','dba','naics','state','zip','address','domain','phone','principal','revenue_cents','headcount','contract_value_cents'];
 export function ExportPage(){
@@ -18,7 +17,7 @@ export function ExportPage(){
  setValidation('');setError(undefined);setRedacted('');setBusy(true);key.current??=crypto.randomUUID();
  try{
   const res=await apiRaw('/v1/exports',{method:'POST',body:{buy_box_id:id,columns,fit},idempotencyKey:key.current});
-  const csv=z.string().parse(await res.text());
+  const csv=await readResponseText(res);
   const fields=res.headers.get('X-Rowan-Redacted-Fields')?.split(',').map(f=>f.trim()).filter(Boolean).join(', ')??'';
   const url=URL.createObjectURL(new Blob([csv],{type:'text/csv'}));
   const link=document.createElement('a');link.href=url;
@@ -27,7 +26,7 @@ export function ExportPage(){
   link.download='rowan-'+slug+'-'+new Date(Date.now()).toISOString().slice(0,10)+'.csv';
   document.body.append(link);link.click();link.remove();URL.revokeObjectURL(url);
   setRedacted(fields);key.current=null;
- }catch(err){if(!(err instanceof ApiError&&err.code==='network_error'))key.current=null;setError(err);}finally{setBusy(false);}
+ }catch(err){if(!shouldKeepIdempotencyKey(err))key.current=null;setError(err);}finally{setBusy(false);}
  }}>
  <label>Buy-Box<select disabled={busy} value={id} onChange={e=>{setId(e.target.value);changed();}}>
  <option value="">Select a Buy-Box</option>{list?.buy_boxes.map(b=><option key={b.id} value={b.id}>{b.name}</option>)}</select></label>

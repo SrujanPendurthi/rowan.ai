@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Navigate, useLocation, useNavigate } from 'react-router';
 import * as bff from '../api/bff.ts';
 import { setUnauthorizedHandler } from '../api/client.ts';
@@ -9,6 +9,7 @@ export function AuthProvider({children}:{children:ReactNode}) {
   const [expired,setExpired]=useState(false);
   const [me,setMe]=useState<bff.Me|null>(null);
   const [loading,setLoading]=useState(true);
+  const latestRefresh = useRef(0);
   const location=useLocation(); const navigate=useNavigate();
   useEffect(()=>{
     setUnauthorizedHandler(()=>{
@@ -19,8 +20,21 @@ export function AuthProvider({children}:{children:ReactNode}) {
     });
     return ()=>setUnauthorizedHandler(()=>{});
   },[location.pathname,location.search,navigate]);
-  async function refresh() { setMe(await bff.me());setExpired(false); }
-  useEffect(()=>{ void refresh().catch(()=>setMe(null)).finally(()=>setLoading(false)); },[]);
+  async function refresh() {
+    const version = ++latestRefresh.current;
+    try {
+      const value = await bff.me();
+      if (version === latestRefresh.current) {
+        setMe(value);
+        setExpired(false);
+      }
+    } finally {
+      if (version === latestRefresh.current) setLoading(false);
+    }
+  }
+  useEffect(() => {
+    void refresh().catch(() => { /* The initial session stays signed out. */ });
+  }, []);
   async function signOut() { await bff.logout();setMe(null);navigate('/login'); }
   return <AuthContext.Provider value={{expired,me,loading,refresh,signOut}}>{children}</AuthContext.Provider>;
 }

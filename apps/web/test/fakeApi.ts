@@ -20,6 +20,12 @@ export function renderApp(path: string) {
 export const account = {user:{id:'00000000-0000-4000-8000-000000000001',email:'a@example.com'},
   workspace:{id:'00000000-0000-4000-8000-000000000002',name:'Desk',tier:'solo'}};
 export const json = (body: unknown, status = 200) => Response.json(body, {status});
+export const apiError = (status: number, code: string, message: string) => json({error: {code, message}}, status);
+export function deferredResponse() {
+  let resolve!: (response: Response) => void;
+  const response = new Promise<Response>(finish => { resolve = finish; });
+  return {response, resolve};
+}
 export const sessionRoutes = {
   'GET /api/v1/buy-boxes': () => json({buy_boxes:[]}),
   'GET /api/v1/review-queue': () => json({candidates:[]}),

@@ -1,6 +1,6 @@
 import {expect,test} from 'vitest';
-import {screen,fireEvent,waitFor} from '@testing-library/react';
-import {fakeApi,renderApp,json,sessionRoutes} from './fakeApi.ts';
+import {screen,fireEvent,waitFor,within} from '@testing-library/react';
+import {fakeApi,renderApp,json,apiError,sessionRoutes} from './fakeApi.ts';
 const id='00000000-0000-4000-8000-000000000010';
 const candidate={id,canonical_company_id:id,source_record_id:id,source_system:'filing',external_ref:'ref1',score:.7,match_reasons:['name']};
 test.each([['Merge','merge'],['Keep separate','reject']])('%s resolves with key and removes row',async(label,action)=>{
@@ -15,4 +15,46 @@ test.each([['Merge','merge'],['Keep separate','reject']])('%s resolves with key 
 test('empty review queue',async()=>{
  fakeApi({...sessionRoutes,'GET /api/v1/review-queue':()=>json({candidates:[]})});
  renderApp('/review');await screen.findByText('Nothing to review.');
+});
+test('review retries a 502 with the same key and clears the key on a different 409', async () => {
+ const responses = [apiError(502, 'core_unavailable', 'Core unavailable'),
+  apiError(409, 'do_not_merge', 'Cannot merge'), apiError(409, 'do_not_merge', 'Still cannot merge')];
+ const calls = fakeApi({...sessionRoutes, 'GET /api/v1/review-queue': () => json({candidates: [candidate]}),
+  ['POST /api/v1/review-queue/' + id + '/resolve']: () => responses.shift()!,
+ });
+ renderApp('/review');
+ await screen.findByText('ref1');
+ for (const message of ['Core unavailable', 'Cannot merge', 'Still cannot merge']) {
+  fireEvent.click(screen.getByRole('button', {name: 'Merge'}));
+  await screen.findByText(message);
+ }
+ const keys = calls.filter(c => c.method === 'POST').map(c => c.headers.get('Idempotency-Key'));
+ expect(keys[0]).toBeTruthy();
+ expect(keys[1]).toBe(keys[0]);
+ expect(keys[2]).toBeTruthy();
+ expect(keys[2]).not.toBe(keys[1]);
+});
+
+test('a pending review key survives working on another item and is scoped to its action', async () => {
+ const second = '00000000-0000-4000-8000-000000000011';
+ const calls = fakeApi({...sessionRoutes,
+  'GET /api/v1/review-queue': () => json({candidates: [candidate, {...candidate, id: second, external_ref: 'ref2'}]}),
+  ['POST /api/v1/review-queue/' + id + '/resolve']: () => { throw new TypeError('offline'); },
+  ['POST /api/v1/review-queue/' + second + '/resolve']: () => json({candidate_id: second, status: 'merged'}),
+ });
+ renderApp('/review');
+ const firstRow = within((await screen.findByText('ref1')).closest('section')!);
+ const secondRow = within(screen.getByText('ref2').closest('section')!);
+ fireEvent.click(firstRow.getByRole('button', {name: 'Merge'}));
+ await screen.findByText('Network error. Please retry.');
+ fireEvent.click(secondRow.getByRole('button', {name: 'Merge'}));
+ await waitFor(() => expect(screen.queryByText('ref2')).not.toBeInTheDocument());
+ fireEvent.click(firstRow.getByRole('button', {name: 'Keep separate'}));
+ await screen.findByText('Network error. Please retry.');
+ fireEvent.click(firstRow.getByRole('button', {name: 'Merge'}));
+ await screen.findByText('Network error. Please retry.');
+ const [merge, reject, retry] = calls.filter(c => c.url.endsWith('/' + id + '/resolve'));
+ expect(reject!.headers.get('Idempotency-Key')).not.toBe(merge!.headers.get('Idempotency-Key'));
+ expect(retry!.headers.get('Idempotency-Key')).toBe(merge!.headers.get('Idempotency-Key'));
+ expect(await retry!.json()).toEqual({action: 'merge'});
 });

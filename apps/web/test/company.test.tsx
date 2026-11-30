@@ -3,8 +3,8 @@ import {Link,MemoryRouter,Routes,Route} from 'react-router';
 import {CompanyPage} from '../src/company/CompanyPage.tsx';
 import {SplitDialog} from '../src/company/SplitDialog.tsx';
 import {expect,test} from 'vitest';
-import {screen,fireEvent,waitFor} from '@testing-library/react';
-import {fakeApi,renderApp,json,sessionRoutes} from './fakeApi.ts';
+import {screen,fireEvent,within} from '@testing-library/react';
+import {fakeApi,renderApp,json,apiError,sessionRoutes} from './fakeApi.ts';
 import type {Company} from '../../bff/src/core/schemas.ts';
 const id='00000000-0000-4000-8000-000000000010';
 const second='00000000-0000-4000-8000-000000000011';
@@ -30,6 +30,25 @@ test.each(['post_sale_proxy','confirmed_transfer',null] as const)('proxy label %
  renderApp('/companies/'+id);
  await screen.findByText(label==='post_sale_proxy'?'Post-sale proxy (inferred, not a confirmed transfer)':label==='confirmed_transfer'?'Confirmed transfer':'No post-sale signals in the current window.');
 });
+test('proxy signal includes its citation and data quality badge', async () => {
+ fakeApi(routes({...company, proxy_summary: {
+  label: 'post_sale_proxy', in_window: true, window_start: date, window_end: date, signal_count: 1,
+  signals: [{type: 'ucc_filing', observed_at: date, citation: {...citation, source_ref: 'ucc-123', data_quality_status: 'verified_filing'}}],
+ }}));
+ renderApp('/companies/' + id);
+ const signal = await screen.findByText(/ucc filing.*registry.*ucc-123/);
+ expect(signal).toHaveTextContent(date);
+ expect(within(signal).getByText('Verified filing')).toBeVisible();
+});
+test('redacted revenue preserves the marker and citation data', async () => {
+ fakeApi(routes({...company, citations: [{...citation, field_value: '[REDACTED]'}]}));
+ renderApp('/companies/' + id);
+ const row = (await screen.findByText('revenue_cents')).closest('tr')!;
+ expect(row).toHaveTextContent('[REDACTED]');
+ expect(row).toHaveTextContent('Commercial estimate');
+ expect(row).toHaveTextContent('filing1');
+ expect(row).toHaveTextContent('Deal Team tier and above');
+});
 test('split requires selection, remaining source, reason, and posts with key',async()=>{
  const calls=fakeApi({...routes(),['GET /api/v1/companies/'+second]:()=>json({...company,id:second,display_name:'Split entity'}),
  ['POST /api/v1/companies/'+id+'/split']:()=>json({new_canonical_id:second})});
@@ -48,6 +67,47 @@ test('split requires selection, remaining source, reason, and posts with key',as
  const req=calls.find(c=>c.method==='POST')!;
  expect(await req.json()).toEqual({source_record_ids:[id],reason:'Separate entities'});
  expect(req.headers.get('Idempotency-Key')).toBeTruthy();
+ expect(calls.filter(c=>c.url.endsWith('/review-queue'))).toHaveLength(2);
+});
+
+test('split retries a 502 with the same key and clears the key on a 422', async () => {
+ const responses = [apiError(502, 'core_unavailable', 'Core unavailable'),
+  apiError(422, 'invalid_split', 'Invalid split'), apiError(422, 'invalid_split', 'Still invalid')];
+ const calls = fakeApi({...routes(), ['POST /api/v1/companies/' + id + '/split']: () => responses.shift()!});
+ renderApp('/companies/' + id);
+ await screen.findByText('Acme');
+ fireEvent.click(screen.getAllByRole('checkbox')[0]!);
+ fireEvent.click(screen.getByRole('button', {name: 'Split selected…'}));
+ fireEvent.change(screen.getByLabelText('Reason'), {target: {value: 'Separate entities'}});
+ for (const message of ['Core unavailable', 'Invalid split', 'Still invalid']) {
+  fireEvent.click(screen.getByRole('button', {name: 'Confirm split'}));
+  await screen.findByText(message);
+ }
+ const keys = calls.filter(c => c.method === 'POST').map(c => c.headers.get('Idempotency-Key'));
+ expect(keys[0]).toBeTruthy();
+ expect(keys[1]).toBe(keys[0]);
+ expect(keys[2]).toBeTruthy();
+ expect(keys[2]).not.toBe(keys[1]);
+});
+
+test('split selection changes cannot reuse a pending key for different records', async () => {
+ let attempt = 0;
+ const calls = fakeApi({['POST /api/v1/companies/' + id + '/split']: () => {
+  if (attempt++ === 0) throw new TypeError('offline');
+  return apiError(422, 'invalid_split', 'Invalid split');
+ }});
+ const dialog = (sourceRecordIds: string[]) => <MemoryRouter><SplitDialog companyId={id} sourceRecordIds={sourceRecordIds} onClose={() => {}}/></MemoryRouter>;
+ const {rerender} = render(dialog([id]));
+ fireEvent.change(screen.getByLabelText('Reason'), {target: {value: 'Separate entities'}});
+ fireEvent.click(screen.getByRole('button', {name: 'Confirm split'}));
+ await screen.findByText('Network error. Please retry.');
+ rerender(dialog([second]));
+ fireEvent.click(screen.getByRole('button', {name: 'Confirm split'}));
+ await screen.findByText('Invalid split');
+ const [first, changed] = calls;
+ expect(changed!.headers.get('Idempotency-Key')).toBeTruthy();
+ expect(changed!.headers.get('Idempotency-Key')).not.toBe(first!.headers.get('Idempotency-Key'));
+ expect(await changed!.json()).toMatchObject({source_record_ids: [second]});
 });
 
 test('company navigation closes stale split dialog',async()=>{

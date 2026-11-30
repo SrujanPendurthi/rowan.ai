@@ -1,6 +1,6 @@
 import {expect,test,vi} from 'vitest';
 import {screen,fireEvent,waitFor} from '@testing-library/react';
-import {fakeApi,renderApp,json,sessionRoutes} from './fakeApi.ts';
+import {fakeApi,renderApp,json,apiError,sessionRoutes} from './fakeApi.ts';
 const id='00000000-0000-4000-8000-000000000010';
 const list=()=>json({buy_boxes:[{id,name:'FL Trades',criteria:{},thesis_notes:'',created_at:'2026-11-21T00:00:00Z',updated_at:'2026-11-21T00:00:00Z'}]});
 test('no column blocks export',async()=>{
@@ -31,6 +31,61 @@ test('export 400 message inline',async()=>{
  fakeApi({...sessionRoutes,'GET /api/v1/buy-boxes':list,'POST /api/v1/exports':()=>json({error:{code:'invalid_request',message:'unknown export column'}},400)});
  renderApp('/exports?buy_box='+id);await screen.findByRole('option',{name:'FL Trades'});
  fireEvent.click(screen.getByRole('button',{name:'Export CSV'}));await screen.findByText('unknown export column');
+});
+test('export retries a 502 with the same key and clears the key on a 400', async () => {
+ const responses = [apiError(502, 'core_unavailable', 'Core unavailable'),
+  apiError(400, 'invalid_request', 'Invalid export'), apiError(400, 'invalid_request', 'Still invalid')];
+ const calls = fakeApi({...sessionRoutes, 'GET /api/v1/buy-boxes': list,
+  'POST /api/v1/exports': () => responses.shift()!,
+ });
+ renderApp('/exports?buy_box=' + id);
+ await screen.findByRole('option', {name: 'FL Trades'});
+ for (const message of ['Core unavailable', 'Invalid export', 'Still invalid']) {
+  fireEvent.click(screen.getByRole('button', {name: 'Export CSV'}));
+  await screen.findByText(message);
+ }
+ const keys = calls.filter(c => c.method === 'POST').map(c => c.headers.get('Idempotency-Key'));
+ expect(keys[0]).toBeTruthy();
+ expect(keys[1]).toBe(keys[0]);
+ expect(keys[2]).toBeTruthy();
+ expect(keys[2]).not.toBe(keys[1]);
+});
+
+test.each([['fail', 'fit', ['match', 'fail']], ['revenue_cents', 'columns', ['legal_name', 'state', 'naics', 'revenue_cents']]] as const)(
+ 'changing %s after an unknown outcome sends a different export key', async (label, field, value) => {
+  let attempt = 0;
+  const calls = fakeApi({...sessionRoutes, 'GET /api/v1/buy-boxes': list,
+   'POST /api/v1/exports': () => attempt++ === 0 ? apiError(502, 'core_unavailable', 'Core unavailable') : apiError(400, 'invalid_request', 'Invalid export'),
+  });
+  renderApp('/exports?buy_box=' + id);
+  await screen.findByRole('option', {name: 'FL Trades'});
+  fireEvent.click(screen.getByRole('button', {name: 'Export CSV'}));
+  await screen.findByText('Core unavailable');
+  fireEvent.click(screen.getByLabelText(label));
+  fireEvent.click(screen.getByRole('button', {name: 'Export CSV'}));
+  await screen.findByText('Invalid export');
+  const [first, changed] = calls.filter(c => c.method === 'POST');
+  expect(changed!.headers.get('Idempotency-Key')).toBeTruthy();
+  expect(changed!.headers.get('Idempotency-Key')).not.toBe(first!.headers.get('Idempotency-Key'));
+  expect(await changed!.json()).toMatchObject({[field]: value});
+ });
+
+test('export keeps its key if the successful response body cannot be read', async () => {
+ vi.spyOn(console, 'error').mockImplementation(() => {});
+ const unreadable = new Response(new ReadableStream({start(controller) { controller.error(new TypeError('stream lost')); }}));
+ let attempt = 0;
+ const calls = fakeApi({...sessionRoutes, 'GET /api/v1/buy-boxes': list,
+  'POST /api/v1/exports': () => attempt++ === 0 ? unreadable : apiError(400, 'invalid_request', 'Invalid export'),
+ });
+ renderApp('/exports?buy_box=' + id);
+ await screen.findByRole('option', {name: 'FL Trades'});
+ fireEvent.click(screen.getByRole('button', {name: 'Export CSV'}));
+ await screen.findByText('Unexpected response from the server.');
+ fireEvent.click(screen.getByRole('button', {name: 'Export CSV'}));
+ await screen.findByText('Invalid export');
+ const [first, retry] = calls.filter(c => c.method === 'POST');
+ expect(first!.headers.get('Idempotency-Key')).toBeTruthy();
+ expect(retry!.headers.get('Idempotency-Key')).toBe(first!.headers.get('Idempotency-Key'));
 });
 
 test('no fit blocks export',async()=>{

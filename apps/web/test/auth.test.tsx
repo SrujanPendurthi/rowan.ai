@@ -2,8 +2,8 @@ import {render} from '@testing-library/react';
 import {MemoryRouter,useLocation} from 'react-router';
 import {App} from '../src/App.tsx';
 import { expect, test } from 'vitest';
-import { screen, fireEvent, waitFor } from '@testing-library/react';
-import { fakeApi, renderApp, json, account, sessionRoutes } from './fakeApi.ts';
+import { act, screen, fireEvent, waitFor } from '@testing-library/react';
+import { deferredResponse, fakeApi, renderApp, json, account, sessionRoutes } from './fakeApi.ts';
 const denied = () => json({error:{code:'unauthorized',message:'authentication required'}},401);
 function fill() {
   fireEvent.change(screen.getByLabelText('Email'),{target:{value:'a@example.com'}});
@@ -22,6 +22,20 @@ test('wrong password stays inline',async () => {
   fakeApi({'GET /api/me':denied,'POST /api/auth/login':()=>json({error:{code:'invalid_credentials',message:'invalid email or password'}},401)});
   renderApp('/login'); fill(); fireEvent.click(screen.getByRole('button',{name:'Log in'}));
   await screen.findByText('invalid email or password');
+});
+test('a slow signed-out initial me response cannot undo login', async () => {
+  const initial = deferredResponse();
+  let authenticated = false;
+  fakeApi({...sessionRoutes, 'GET /api/me': () => authenticated ? json(account) : initial.response,
+    'POST /api/auth/login': () => { authenticated = true; return json(account); },
+  });
+  render(<MemoryRouter initialEntries={['/login']}><App/><CurrentLocation/></MemoryRouter>);
+  fill();
+  fireEvent.click(screen.getByRole('button', {name: 'Log in'}));
+  await waitFor(() => expect(screen.getByTestId('location')).toHaveTextContent('/buy-boxes'));
+  await act(async () => { initial.resolve(denied()); });
+  expect(screen.getByRole('heading', {name: 'Buy-Boxes'})).toBeVisible();
+  expect(screen.getByTestId('location').textContent).toBe('/buy-boxes');
 });
 test('signup sends workspace_name and reaches buy boxes; signout calls logout',async () => {
   let authenticated = false;
