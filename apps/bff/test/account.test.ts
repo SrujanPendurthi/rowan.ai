@@ -66,8 +66,53 @@ async function invalid(response: Response): Promise<void> {
   assert.deepEqual(await response.json(), { error: { code: 'invalid_token', message: 'This link is invalid or expired.' } });
 }
 
-async function signup(client: Client): Promise<void> {
-  assert.equal((await post(client, 'signup', { email, password, workspace_name: 'Desk' })).status, 201);
+async function signup(client: Client, address = email): Promise<void> {
+  assert.equal((await post(client, 'signup', { email: address, password, workspace_name: 'Desk' })).status, 201);
+}
+
+async function userId(pool: pg.Pool, address: string): Promise<string> {
+  return (await pool.query<{ id: string }>('SELECT id FROM users WHERE email = $1', [address])).rows[0]!.id;
+}
+
+// Writes a valid link token directly, so a test does not depend on mail delivery.
+async function plant(pool: pg.Pool, id: string, purpose: 'reset' | 'verify' = 'reset'): Promise<string> {
+  const token = randomBytes(32).toString('base64url');
+  await pool.query(
+    `INSERT INTO account_tokens (user_id, purpose, token_hash, expires_at) VALUES ($1, $2, $3, $4)
+     ON CONFLICT (user_id, purpose) DO UPDATE SET token_hash = EXCLUDED.token_hash, expires_at = EXCLUDED.expires_at`,
+    [id, purpose, hashToken(token), new Date(start.getTime() + 30 * minute)],
+  );
+  return token;
+}
+
+const tokenRows = async (pool: pg.Pool, token: string) => (await pool.query(
+  'SELECT 1 FROM account_tokens WHERE token_hash = $1', [hashToken(token)],
+)).rowCount;
+
+// Stalls the first pool.query whose SQL matches until released. Other calls pass through.
+function gated(pool: pg.Pool, match: (sql: string) => boolean) {
+  const entered = Promise.withResolvers<void>();
+  const open = Promise.withResolvers<void>();
+  let armed = true;
+  const proxy = new Proxy(pool, {
+    get(target, property) {
+      if (property === 'query') {
+        return async (...args: unknown[]) => {
+          const first = args[0];
+          const sql = typeof first === 'string' ? first : (first as { text: string }).text;
+          if (armed && match(sql)) {
+            armed = false;
+            entered.resolve();
+            await open.promise;
+          }
+          return (target.query as (...rest: unknown[]) => unknown)(...args);
+        };
+      }
+      const value: unknown = Reflect.get(target, property, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+  return { pool: proxy, entered: entered.promise, release: () => open.resolve() };
 }
 
 test('mail is off by default, and file mode requires insecure cookies and a directory', async (t) => {
@@ -78,6 +123,9 @@ test('mail is off by default, and file mode requires insecure cookies and a dire
   assert.throws(() => loadConfig({ ...env, ROWAN_MAIL: 'file', ROWAN_MAIL_DIR: '/tmp/mail' }), /ROWAN_COOKIE_SECURE=false/);
   assert.throws(() => loadConfig({ ...env, ROWAN_MAIL: 'file', ROWAN_COOKIE_SECURE: 'false' }), /ROWAN_MAIL_DIR/);
   assert.throws(() => loadConfig({ ...env, ROWAN_MAIL: 'smtp' }), /ROWAN_MAIL/);
+  assert.throws(() => loadConfig({
+    ...env, ROWAN_MAIL: 'file', ROWAN_MAIL_DIR: 'relative/mail', ROWAN_COOKIE_SECURE: 'false',
+  }), /ROWAN_MAIL_DIR: must be an absolute path/);
 
   const client = await startApp(t, { pool, config });
   const capability = await client.request('GET', '/api/auth/mail');
@@ -132,10 +180,10 @@ test('reset links are private, expire, supersede earlier links and revoke sessio
   };
   const reset = (token: string, newPassword = replacement) => post(client, 'reset', { token, password: newPassword });
   assert.equal((await post(client, 'forgot', { email })).status, 202);
-  // The accepted request supersedes the first link even if delivery is still pending.
-  await invalid(await reset(first));
+  // Redemption does not wait on issuance, so wait for the new link before checking the old one.
   const second = await nextMail(directory, seen, 'reset');
   assert.notEqual(first, second);
+  await invalid(await reset(first));
   await invalid(await reset((second.startsWith('a') ? 'b' : 'a') + second.slice(1)));
   now = new Date(now.getTime() + 30 * minute);
   await invalid(await reset(second));
@@ -147,9 +195,12 @@ test('reset links are private, expire, supersede earlier links and revoke sessio
     assert.equal(response.status, 400);
     assert.match(await response.text(), /invalid_request/);
   }
+  // One process hashes one reset at a time, so the second attempt is either busy (429) or already spent (400).
   const responses = await Promise.all([reset(third), reset(third)]);
-  assert.deepEqual(responses.map(({ status }) => status).sort(), [200, 400]);
-  await invalid(responses.find(({ status }) => status === 400)!);
+  assert.equal(responses.filter(({ status }) => status === 200).length, 1);
+  const other = responses.find(({ status }) => status !== 200)!;
+  if (other.status === 400) await invalid(other);
+  else assert.equal(other.status, 429);
   await invalid(await reset(third));
   for (const session of [firstSession, secondSession]) {
     const cookie = session.headers.get('set-cookie')!.split(';')[0]!;
@@ -206,12 +257,15 @@ test('verification preserves login and only records the verification timestamp',
   assert.equal((await readdir(directory)).length, 3);
 });
 
-test('account limits normalize email, use socket IP and bound the number of keys', async (t) => {
+test('account limits normalize email, use socket IP for link requests and evict the oldest key at capacity', async (t) => {
   const limiter = new AccountLimiter(1, 2);
   assert.equal(limiter.take('a', start), 0);
   assert.equal(limiter.take('b', start), 0);
+  // At capacity the oldest entry is evicted, so an unseen key is never rejected.
+  assert.equal(limiter.take('c', start), 0);
   assert.equal(limiter.take('c', start), 900);
-  assert.equal(limiter.take('a', start), 900);
+  assert.equal(limiter.take('b', start), 900);
+  assert.equal(limiter.take('a', start), 0);
   assert.equal(limiter.take('c', new Date(start.getTime() + 15 * minute)), 0);
 
   const pool = await newTestDB(t);
@@ -221,19 +275,21 @@ test('account limits normalize email, use socket IP and bound the number of keys
   const blocked = await post(client, 'forgot', { email: email.toUpperCase() });
   assert.equal(blocked.status, 429);
   assert.equal(blocked.headers.get('retry-after'), '900');
-  for (let i = 6; i <= 20; i++) {
+  // The per-IP limit is 100 per window, counted per socket address, and ignores forwarding headers.
+  for (let i = 7; i <= 101; i++) {
     const response = await client.request('POST', '/api/auth/forgot', {
-      body: { email: `other${i}@example.com` }, headers: { 'X-Forwarded-For': `198.51.100.${i}` },
+      body: { email: `other${i}@example.com` }, headers: { 'X-Forwarded-For': `198.51.100.${i % 250}` },
     });
-    assert.equal(response.status, i === 20 ? 429 : 202);
+    assert.equal(response.status, i === 101 ? 429 : 202);
   }
-  for (let i = 0; i <= 20; i++) {
-    const response = await client.request('POST', '/api/auth/reset', {
+  // Redemption has no per-IP limit.
+  for (let i = 0; i < 30; i++) {
+    await invalid(await client.request('POST', '/api/auth/reset', {
       body: { token: randomBytes(32).toString('base64url'), password },
-      headers: { 'X-Forwarded-For': `198.51.100.${i}` },
-    });
-    if (i === 20) assert.equal(response.status, 429);
-    else await invalid(response);
+    }));
+    await invalid(await client.request('POST', '/api/auth/verify', {
+      body: { token: randomBytes(32).toString('base64url') },
+    }));
   }
 });
 
@@ -251,4 +307,123 @@ test('delivery failure leaves the accepted response and logs only a fixed messag
   assert.deepEqual(await response.json(), { ok: true });
   await logged.promise;
   assert.deepEqual(error.mock.calls.map(call => call.arguments), [['account email delivery failed']]);
+});
+
+test('two instances racing one reset link: one wins and the loser changes nothing', { timeout: 30_000 }, async (t) => {
+  const pool = await newTestDB(t);
+  const config = mailConfig(await mailDirectory(t));
+  const a = await startApp(t, { pool, config, now: () => start });
+  const b = await startApp(t, { pool, config, now: () => start });
+  await signup(a);
+  const token = await plant(pool, await userId(pool, email));
+  const [first, second] = await Promise.all([
+    post(a, 'reset', { token, password: 'first strong password' }),
+    post(b, 'reset', { token, password: 'second strong password' }),
+  ]);
+  assert.deepEqual([first.status, second.status].sort(), [200, 400]);
+  await invalid(first.status === 400 ? first : second);
+  const [winner, loser] = first.status === 200
+    ? ['first strong password', 'second strong password'] : ['second strong password', 'first strong password'];
+  assert.equal((await post(a, 'login', { email, password: loser })).status, 401);
+  assert.equal((await post(a, 'login', { email, password: winner })).status, 200);
+  assert.equal(await tokenRows(pool, token), 0);
+});
+
+test('a login that checked the old password cannot start a session after a reset', { timeout: 30_000 }, async (t) => {
+  const pool = await newTestDB(t);
+  const config = mailConfig(await mailDirectory(t));
+  const gate = gated(pool, (sql) => sql.includes('INSERT INTO api_keys'));
+  const client = await startApp(t, { pool: gate.pool, config, now: () => start });
+  // Signup uses a dedicated connection, so only the later login insert is held.
+  await signup(client);
+  const login = post(client, 'login', { email, password });
+  await gate.entered;
+  const token = await plant(pool, await userId(pool, email));
+  assert.equal((await post(client, 'reset', { token, password: replacement })).status, 200);
+  gate.release();
+  assert.equal((await login).status, 401);
+  const live = await pool.query("SELECT 1 FROM api_keys WHERE kind = 'session' AND revoked_at IS NULL");
+  assert.equal(live.rowCount, 0);
+  assert.equal((await post(client, 'login', { email, password: replacement })).status, 200);
+});
+
+test('a busy reset attempt leaves its token usable', { timeout: 30_000 }, async (t) => {
+  const pool = await newTestDB(t);
+  const config = mailConfig(await mailDirectory(t));
+  const gate = gated(pool, (sql) => sql.includes('FROM account_tokens AS t JOIN users'));
+  const client = await startApp(t, { pool: gate.pool, config, now: () => start });
+  const other = 'second@example.com';
+  await signup(client);
+  await signup(client, other);
+  const held = await plant(pool, await userId(pool, email));
+  const waiting = await plant(pool, await userId(pool, other));
+  const running = post(client, 'reset', { token: held, password: replacement });
+  await gate.entered;
+  const busy = await post(client, 'reset', { token: waiting, password: replacement });
+  assert.equal(busy.status, 429);
+  assert.equal(busy.headers.get('retry-after'), '1');
+  assert.equal(await tokenRows(pool, waiting), 1);
+  gate.release();
+  assert.equal((await running).status, 200);
+  assert.equal((await post(client, 'reset', { token: waiting, password: replacement })).status, 200);
+  assert.equal(await tokenRows(pool, waiting), 0);
+});
+
+test('a rate-limited reset attempt leaves its token usable', { timeout: 60_000 }, async (t) => {
+  const pool = await newTestDB(t);
+  const client = await startApp(t, { pool, config: mailConfig(await mailDirectory(t)), now: () => start });
+  await signup(client);
+  const id = await userId(pool, email);
+  for (let i = 0; i < 5; i++) {
+    assert.equal((await post(client, 'reset', { token: await plant(pool, id), password: replacement })).status, 200);
+  }
+  const token = await plant(pool, id);
+  const limited = await post(client, 'reset', { token, password: replacement });
+  assert.equal(limited.status, 429);
+  assert.equal(limited.headers.get('retry-after'), '900');
+  assert.equal(await tokenRows(pool, token), 1);
+});
+
+test('a stalled token issuance does not block another user redeeming a link', { timeout: 30_000 }, async (t) => {
+  const pool = await newTestDB(t);
+  const directory = await mailDirectory(t);
+  const gate = gated(pool, (sql) => sql.includes('INSERT INTO account_tokens'));
+  t.after(() => gate.release());
+  const client = await startApp(t, { pool: gate.pool, config: mailConfig(directory), now: () => start });
+  const other = 'second@example.com';
+  await signup(client);
+  await signup(client, other);
+  const token = await plant(pool, await userId(pool, other));
+  assert.equal((await post(client, 'forgot', { email })).status, 202);
+  await gate.entered;
+  assert.equal((await post(client, 'reset', { token, password: replacement })).status, 200);
+  gate.release();
+  await nextMail(directory, new Set(), 'reset');
+});
+
+test('a stalled mail send times out, drains and logs only a fixed message', { timeout: 10_000 }, async (t) => {
+  const pool = await newTestDB(t);
+  const send = t.mock.fn(() => new Promise<void>(() => {}));
+  const client = await startApp(t, {
+    pool, config: mailConfig(await mailDirectory(t)), mailer: { send }, mailTimeoutMs: 50,
+  });
+  await signup(client);
+  const logged = Promise.withResolvers<void>();
+  const error = t.mock.method(console, 'error', () => logged.resolve());
+  const response = await post(client, 'forgot', { email });
+  assert.equal(response.status, 202);
+  assert.deepEqual(await response.json(), { ok: true });
+  await logged.promise;
+  assert.equal(send.mock.callCount(), 1);
+  assert.deepEqual(error.mock.calls.map(call => call.arguments), [['account email delivery failed']]);
+});
+
+test('a completed reset also verifies the email', { timeout: 30_000 }, async (t) => {
+  const pool = await newTestDB(t);
+  const client = await startApp(t, { pool, config: mailConfig(await mailDirectory(t)), now: () => start });
+  await signup(client);
+  const token = await plant(pool, await userId(pool, email));
+  assert.equal((await post(client, 'reset', { token, password: replacement })).status, 200);
+  const row = (await pool.query<{ email_verified_at: Date | null }>('SELECT email_verified_at FROM users')).rows[0]!;
+  assert.deepEqual(row.email_verified_at, start);
 });

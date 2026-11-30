@@ -62,13 +62,9 @@ export class AccountLimiter {
     }
     this.entries.delete(key);
     if (this.entries.size >= this.maxEntries) {
-      // Keep active limits when at capacity. Entries are in window creation order.
-      const first = this.entries.entries().next().value;
-      if (first) {
-        const [oldest, entry] = first;
-        if (entry.expiresAt > time) return Math.ceil((entry.expiresAt - time) / 1000);
-        this.entries.delete(oldest);
-      }
+      // Entries are in window creation order.
+      const oldest = this.entries.keys().next().value;
+      if (oldest !== undefined) this.entries.delete(oldest);
     }
     this.entries.set(key, { count: 1, expiresAt: time + accountWindowMs });
     return 0;

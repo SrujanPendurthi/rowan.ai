@@ -69,6 +69,9 @@ function TokenPage({ verify = false }: { verify?: boolean }) {
         <button disabled={busy}>{title}</button>
       </form> : verify ? <EmailLinkForm verify/> : <p>This page needs a link from your password reset email.</p>}
     <Link to="/login">Log in</Link>
+    {verify && token && !done && <p>
+      <button type="button" disabled={busy} onClick={() => setToken(undefined)}>Request a new verification link</button>
+    </p>}
     {!verify && !done && <p><Link to="/forgot">Request a new reset link</Link></p>}
   </main>;
 }

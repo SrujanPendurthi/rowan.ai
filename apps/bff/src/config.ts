@@ -21,7 +21,7 @@ const envSchema = z.object({
   PORT: z.string().regex(/^\d+$/).transform(Number).pipe(z.number().int().min(1).max(65535)).default(8081),
   ROWAN_COOKIE_SECURE: z.enum(['true', 'false']).default('true').transform((value) => value === 'true'),
   ROWAN_MAIL: z.enum(['off', 'file']).default('off'),
-  ROWAN_MAIL_DIR: z.string().optional(),
+  ROWAN_MAIL_DIR: z.string().refine(path.isAbsolute, 'must be an absolute path').optional(),
 });
 
 export function loadConfig(env: NodeJS.ProcessEnv): Config {

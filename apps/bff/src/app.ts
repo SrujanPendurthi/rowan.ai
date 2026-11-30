@@ -6,9 +6,10 @@ import { keysRoutes } from './keys/routes.ts';
 import { proxyRoutes } from './proxy.ts';
 import type pg from 'pg';
 import type { Config } from './config.ts';
+import type { Mailer } from './mail.ts';
 import { BadRequestError, checkOrigin, PayloadTooLargeError, sendError, sendJSON } from './http.ts';
 
-export type Deps = { pool: pg.Pool; config: Config; now?: () => Date; fetch?: typeof fetch };
+export type Deps = { pool: pg.Pool; config: Config; now?: () => Date; fetch?: typeof fetch; mailer?: Mailer; mailTimeoutMs?: number };
 
 type Route = {
   method: string;
