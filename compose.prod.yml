@@ -26,6 +26,8 @@ services:
     environment:
       DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL}
       ROWAN_PROVIDER: registry
+      ROWAN_BILLING: ${ROWAN_BILLING:-off}
+      ROWAN_STRIPE_WEBHOOK_SECRETS: ${ROWAN_STRIPE_WEBHOOK_SECRETS:-}
     depends_on:
       db:
         condition: service_healthy
@@ -47,6 +49,7 @@ services:
     environment:
       DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL}
       ROWAN_CORE_URL: http://core:8080
+      ROWAN_BILLING: ${ROWAN_BILLING:-off}
       ROWAN_WEB_ORIGIN: ${ROWAN_WEB_ORIGIN:?Set ROWAN_WEB_ORIGIN}
     depends_on:
       core:

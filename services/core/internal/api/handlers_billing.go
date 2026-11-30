@@ -12,8 +12,9 @@ import (
 )
 
 const (
-	billingBodyLimit = 256 << 10
-	billingInFlight  = 16
+	billingBodyLimit   = 256 << 10
+	billingInFlight    = 16
+	billingReadTimeout = 10 * time.Second
 )
 
 func (s *server) billingWebhook() http.HandlerFunc {
@@ -48,8 +49,11 @@ func (s *server) billingWebhook() http.HandlerFunc {
 			s.write(w, invalid)
 			return
 		}
+		controller := http.NewResponseController(w)
+		deadlineErr := controller.SetReadDeadline(time.Now().Add(billingReadTimeout))
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, billingBodyLimit))
 		if err != nil {
+			w.Header().Set("Connection", "close")
 			var tooLarge *http.MaxBytesError
 			if errors.As(err, &tooLarge) {
 				s.write(w, errorResponse(413, "payload_too_large", "payload too large", nil))
@@ -57,6 +61,9 @@ func (s *server) billingWebhook() http.HandlerFunc {
 				s.write(w, invalid)
 			}
 			return
+		}
+		if deadlineErr == nil {
+			_ = controller.SetReadDeadline(time.Time{})
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 		defer cancel()

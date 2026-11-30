@@ -22,14 +22,15 @@ var errSignature = errors.New("invalid webhook signature")
 // VerifySignature checks Stripe's timestamp and every v1 MAC against every active secret.
 // Format: https://docs.stripe.com/webhooks#verify-webhook-signatures-manually
 func VerifySignature(payload []byte, header string, secrets []string, now time.Time) error {
-	if len(header) == 0 || len(header) > MaxSignatureBytes || strings.ContainsAny(header, "\r\n") {
+	if len(header) == 0 || len(header) > MaxSignatureBytes ||
+		strings.ContainsFunc(header, func(r rune) bool { return r < ' ' || r == 0x7f }) {
 		return errSignature
 	}
 	var timestamp string
 	var signatures [][]byte
 	for field := range strings.SplitSeq(header, ",") {
-		name, value, ok := strings.Cut(strings.Trim(field, " \t"), "=")
-		if !ok || name == "" || value == "" || strings.ContainsAny(name, " \t") {
+		name, value, ok := strings.Cut(strings.Trim(field, " "), "=")
+		if !ok || name == "" || value == "" || strings.Contains(name, " ") {
 			return errSignature
 		}
 		switch name {

@@ -7,6 +7,7 @@ import test from 'node:test';
 import pg from 'pg';
 import { createApp } from '../src/app.ts';
 import { loadConfig } from '../src/config.ts';
+import { stripeWebhookForward } from '../src/proxy.ts';
 import { startApp } from './helpers/server.ts';
 
 const cookie = { Cookie: 'other=secret; rowan_session=rk_sess_proxy' };
@@ -256,12 +257,13 @@ test('Stripe webhook forwards raw bytes and only required headers without sessio
   assert.deepEqual(request.body, raw);
   assert.equal(request.headers['stripe-signature'], webhookHeaders['Stripe-Signature']);
   assert.equal(request.headers['content-type'], webhookHeaders['Content-Type']);
-  const extra = await client.request('POST', '/stripe/webhook', {
+  const extra = await client.request('POST', '/stripe/webhook?ignored=1', {
     origin: 'https://foreign.example', body: raw,
     headers: { ...webhookHeaders, ...cookie, Authorization: 'Bearer private', 'Idempotency-Key': 'private' },
   });
   assert.equal(extra.status, 400);
   const extraForward = core.requests[1]!;
+  assert.equal(extraForward.url, '/stripe/webhook');
   for (const name of ['authorization', 'cookie', 'origin', 'idempotency-key']) {
     assert.equal(extraForward.headers[name], undefined);
   }
@@ -319,22 +321,56 @@ test('Stripe webhook enforces the 256 KiB body limit for both declared and strea
   assert.equal(core.requests.length, 1);
 });
 
-test('Stripe webhook does not dispatch a raw path with dot segments', async (t) => {
+test('Stripe webhook rejects dot segments, double slashes, absolute-form URLs and signature controls', { timeout: 5000 }, async (t) => {
   const pool = new pg.Pool();
   t.after(() => pool.end());
   const app = createApp({ pool, config: { ...config, billingEnabled: true }, fetch: async () => {
     assert.fail('a normalized path must not dispatch the webhook');
   } });
-  const req = new http.IncomingMessage(new Socket());
-  req.method = 'POST';
-  req.url = '/alias/../stripe/webhook';
-  req.headersDistinct = { 'stripe-signature': [webhookHeaders['Stripe-Signature']] };
-  req.push(null);
-  const res = new http.ServerResponse(req);
-  const ended = Promise.withResolvers<number>();
-  t.mock.method(res, 'end', () => { ended.resolve(res.statusCode); return res; });
-  app(req, res);
-  assert.equal(await ended.promise, 404);
+  const cases = [
+    { url: '/alias/../stripe/webhook', suffix: '', status: 404 },
+    { url: '/stripe//webhook', suffix: '', status: 404 },
+    { url: 'http://localhost/stripe/webhook', suffix: '', status: 404 },
+    ...['\t', '\0', '\r', '\n', '\x7f'].map((char) => ({ url: '/stripe/webhook', suffix: `,extra=a${char}b`, status: 400 })),
+  ];
+  for (const { url, suffix, status } of cases) {
+    const req = new http.IncomingMessage(new Socket());
+    req.method = 'POST';
+    req.url = url;
+    req.headersDistinct = { 'stripe-signature': [webhookHeaders['Stripe-Signature'] + suffix] };
+    req.push(null);
+    const res = new http.ServerResponse(req);
+    const ended = Promise.withResolvers<number>();
+    t.mock.method(res, 'end', () => { ended.resolve(res.statusCode); return res; });
+    app(req, res);
+    assert.equal(await ended.promise, status);
+  }
+});
+
+test('Stripe webhook abandons a slow upload without forwarding partial bytes', { timeout: 5000 }, async (t) => {
+  const pool = new pg.Pool();
+  t.after(() => pool.end());
+  let forwards = 0;
+  const forward = stripeWebhookForward({
+    pool, config: { ...config, billingEnabled: true }, webhookReadTimeoutMs: 25,
+    fetch: async () => { forwards++; return new Response(null); },
+  });
+  const handled = Promise.withResolvers<void>();
+  const server = http.createServer((req, res) => {
+    void forward(req, res).then(handled.resolve, handled.reject);
+  });
+  t.after(() => { server.close(); server.closeAllConnections(); });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const request = http.request({ host: '127.0.0.1', port: address.port, method: 'POST',
+    path: '/stripe/webhook', headers: { ...webhookHeaders, 'Content-Length': '2' } });
+  t.after(() => { request.destroy(); });
+  const disconnected = once(request, 'error');
+  request.write('{');
+  await Promise.all([handled.promise, disconnected]);
+  assert.equal(forwards, 0);
 });
 
 test('Stripe webhook forward has a deadline and suppresses sensitive fetch errors', async (t) => {

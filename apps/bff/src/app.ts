@@ -10,7 +10,7 @@ import type { Mailer } from './mail.ts';
 import { BadRequestError, checkOrigin, PayloadTooLargeError, sendError, sendJSON } from './http.ts';
 
 export type Deps = { pool: pg.Pool; config: Config; now?: () => Date; fetch?: typeof fetch; mailer?: Mailer; mailTimeoutMs?: number;
-  hashPassword?: (password: string) => Promise<string> };
+  hashPassword?: (password: string) => Promise<string>; webhookReadTimeoutMs?: number };
 
 type Route = {
   method: string;

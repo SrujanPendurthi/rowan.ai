@@ -89,11 +89,14 @@ func TestBillingWebhookValidationAndRouteIsolation(t *testing.T) {
 	oversizedSignature := signWebhook(oversized, testNow)
 	wantError(t, post(enabled, strings.NewReader(oversized), oversizedSignature), 413, "payload_too_large")
 	wantError(t, post(enabled, io.NopCloser(strings.NewReader(oversized)), oversizedSignature), 413, "payload_too_large")
-	for _, path := range []string{"/stripe/webhook/", "/stripe/%77ebhook", "/ignored/../stripe/webhook", "/api/v1/stripe/webhook"} {
+	redirect := webhookRequest(enabled, http.MethodPost, "/ignored/../stripe/webhook", strings.NewReader(body), signature)
+	wantStatus(t, redirect, http.StatusTemporaryRedirect)
+	if got := redirect.Header().Get("Location"); got != "/stripe/webhook" {
+		t.Fatalf("cleaned webhook path redirected to %q", got)
+	}
+	for _, path := range []string{"/stripe/webhook/", "/stripe/%77ebhook", "/api/v1/stripe/webhook"} {
 		rec := webhookRequest(enabled, http.MethodPost, path, strings.NewReader(body), signature)
-		if rec.Code != 404 && rec.Code != 301 {
-			t.Fatalf("webhook alias %q returned %d", path, rec.Code)
-		}
+		wantStatus(t, rec, http.StatusNotFound)
 	}
 	for _, method := range []string{"GET", "HEAD", "PUT", "OPTIONS"} {
 		wantStatus(t, webhookRequest(enabled, method, "/stripe/webhook", nil, signature), 404)

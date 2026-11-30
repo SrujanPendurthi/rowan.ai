@@ -29,14 +29,15 @@ export function stripeWebhookForward(deps: Deps) {
     }
     const signatures = req.headersDistinct['stripe-signature'];
     const signature = signatures?.[0];
-    if (signatures?.length !== 1 || !signature || signature.length > 4096) {
+    if (signatures?.length !== 1 || !signature || signature.length > 4096 || /[\x00-\x1f\x7f]/u.test(signature)) {
       reject(400, 'invalid_request', 'invalid request');
       return;
     }
     active++;
     try {
       let body: Buffer;
-      const deadline = setTimeout(() => req.destroy(), webhookReadTimeoutMs);
+      const deadline = setTimeout(() => req.destroy(new Error('webhook upload timed out')),
+        deps.webhookReadTimeoutMs ?? webhookReadTimeoutMs);
       try {
         body = await readBody(req, webhookBodyLimit);
       } catch (error: unknown) {

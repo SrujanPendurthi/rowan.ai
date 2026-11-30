@@ -3,6 +3,7 @@ package billing
 import (
 	"bytes"
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -10,6 +11,41 @@ import (
 
 	"rowan.ai/rowan/services/core/internal/testdb"
 )
+
+func TestDuplicateLockTimeoutDoesNotRecordProcessorFailure(t *testing.T) {
+	pool := testdb.New(t)
+	ctx := t.Context()
+	now := time.Unix(1_800_000_000, 0)
+	body := []byte(`{"id":"evt_locked","type":"test.event","livemode":false}`)
+	event, err := decodeEvent(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	intake := NewIntake(pool, nil, testProcessor(func(context.Context, pgx.Tx, Event) error {
+		t.Error("duplicate reached the processor")
+		return nil
+	}))
+	if err := intake.store(ctx, event, now); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM billing_events WHERE event_id=$1 FOR UPDATE`, event.ID); err != nil {
+		t.Fatal(err)
+	}
+	wait, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	if err := intake.process(wait, event.ID); !errors.Is(err, errEventTransaction) {
+		t.Fatalf("duplicate lock timeout returned %v", err)
+	}
+	var pending bool
+	if err := tx.QueryRow(ctx, `SELECT processed_at IS NULL AND error IS NULL FROM billing_events WHERE event_id=$1`, event.ID).Scan(&pending); err != nil || !pending {
+		t.Fatalf("clean pending row = %v, err = %v", pending, err)
+	}
+}
 
 type testProcessor func(context.Context, pgx.Tx, Event) error
 

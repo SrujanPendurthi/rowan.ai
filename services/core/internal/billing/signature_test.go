@@ -44,6 +44,7 @@ func TestVerifySignature(t *testing.T) {
 		{"missing timestamp", "v1=" + testMAC("1800000000", body, "old"), body, []string{"old"}, false},
 		{"duplicate timestamp", header + ",t=1800000000", body, []string{"old"}, false},
 		{"bad field", header + ",garbage", body, []string{"old"}, false},
+		{"control characters", header + ",extra=a\tb", body, []string{"old"}, false},
 		{"bad hex", header + ",v1=" + strings.Repeat("z", 64), body, []string{"old"}, false},
 		{"wrong MAC length", header + ",v1=aa", body, []string{"old"}, false},
 		{"empty timestamp", "t=,v1=" + testMAC("", body, "old"), body, []string{"old"}, false},

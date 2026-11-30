@@ -19,6 +19,7 @@ import (
 var (
 	ErrInvalidEvent     = errors.New("invalid webhook event")
 	errStoreEvent       = errors.New("billing event insert failed")
+	errEventTransaction = errors.New("billing event transaction failed")
 	errProcessEvent     = errors.New("billing event processing failed")
 	errRecordEventError = errors.New("billing event error update failed")
 )
@@ -155,6 +156,9 @@ func (i *Intake) process(ctx context.Context, id string) error {
 	})
 	if err == nil {
 		return nil
+	}
+	if !errors.Is(err, errProcessEvent) {
+		return errEventTransaction
 	}
 	// The failed transaction rolled back before recording a safe error. A
 	// successful concurrent retry clears it or makes this update a no-op.
