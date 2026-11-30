@@ -13,7 +13,7 @@ import { z } from 'zod';
 import { loadConfig } from '../src/config.ts';
 import {
   BuyBoxListSchema, BuyBoxSchema, CompanySchema, CreditsSchema, DiscoveryResultSchema, EnrichmentRunSchema,
-  ErrorBodySchema, EvaluationsSchema, QuoteSchema,
+  ErrorBodySchema, EvaluationsSchema, QuoteSchema, RegistrySearchPageSchema,
   ReviewQueueSchema,
 } from '../src/core/schemas.ts';
 import type { EnrichmentRun } from '../src/core/schemas.ts';
@@ -100,12 +100,12 @@ test('browser session completes the core loop and revocation applies directly at
   let sessionToken = '';
   let buyBoxId = '';
   let run: EnrichmentRun | undefined;
-  let runBody: { buy_box_id: string; candidates: typeof candidates };
+  let runBody: {
+    buy_box_id: string;
+    candidates: { ref: string; legal_name: string; state: string; ids: { registry_id: string } }[];
+  };
   let creditsAfter = 0;
   let runResponseBody = '';
-  const candidates = [
-    { ref: 'dbpr', legal_name: 'ACME HVAC LLC', state: 'FL', ids: { 'license:fl': 'CGC1520001' } },
-  ];
   async function success<T>(response: Response, schema: z.ZodType<T>, status = 200): Promise<T> {
     const body: unknown = await response.json();
     assert.equal(response.status, status, JSON.stringify(body));
@@ -129,13 +129,19 @@ test('browser session completes the core loop and revocation applies directly at
       { cwd: root, env, timeout: 10_000, signal: t.signal });
     assert.equal((await success(await client.request('GET', '/api/v1/credits'), CreditsSchema)).total, 100);
 
-    await execute(join(directory, 'rowanctl'), ['load', 'dbpr', 'services/core/internal/registry/testdata/dbpr_construction.csv'],
-      { cwd: root, env, timeout: 10_000, signal: t.signal });
+    for (const [source, file] of [
+      ['sam', 'sam_public_v2.dat'],
+      ['dbpr', 'dbpr_construction.csv'],
+      ['sunbiz-corp', 'cordata_q1.txt'],
+    ] as const) {
+      await execute(join(directory, 'rowanctl'), ['load', source, `services/core/internal/registry/testdata/${file}`],
+        { cwd: root, env, timeout: 10_000, signal: t.signal });
+    }
   });
   await t.test('buy box, discovery, quote, and enrichment use the typed contract', async () => {
     const buyBox = await success(await client.request('POST', '/api/v1/buy-boxes', {
       headers: { 'Idempotency-Key': 'bb-1' },
-      body: { name: 'FL HVAC', criteria: { states_in: ['FL'], revenue_min_cents: 200000000 } },
+      body: { name: 'FL HVAC', criteria: { states_in: ['FL'], naics_in: ['23822'], revenue_min_cents: 200000000 } },
     }), BuyBoxSchema, 201);
     buyBoxId = buyBox.id;
     const listed = await success(await client.request('GET', '/api/v1/buy-boxes'), BuyBoxListSchema);
@@ -144,8 +150,27 @@ test('browser session completes the core loop and revocation applies directly at
       body: { buy_box_id: buyBoxId },
     }), DiscoveryResultSchema);
     assert.deepEqual(discovery.results, []);
+    const page = await success(await client.request('POST', '/api/v1/discovery/candidates', {
+      body: { buy_box_id: buyBoxId, sources: ['sam', 'fl_dbpr', 'fl_sunbiz'] },
+    }), RegistrySearchPageSchema);
+    assert.equal(page.buy_box_id, buyBoxId);
+    const acme = page.candidates.filter((candidate) => candidate.name === 'ACME HVAC LLC');
+    assert.deepEqual(acme.map((candidate) => candidate.source_system).sort(), ['fl_dbpr', 'fl_sunbiz', 'sam']);
+    const selected = acme.find((candidate) => candidate.source_system === 'sam');
+    assert.ok(selected);
+    assert.equal(selected.data_quality_status, 'verified_filing');
+    assert.equal(selected.already_enriched, false);
+    assert.deepEqual(selected.criteria.find((criterion) => criterion.criterion === 'revenue_min_cents'), {
+      criterion: 'revenue_min_cents', status: 'UNVERIFIED_LOW_CONFIDENCE', data_quality_status: 'missing',
+    });
+
+    const candidates = [{
+      ref: 'selected', legal_name: selected.name, state: selected.state, ids: { registry_id: selected.registry_id },
+    }];
     const quote = await success(await client.request('POST', '/api/v1/enrichment/quote', { body: { candidates } }), QuoteSchema);
     assert.equal(quote.credits_required, 1);
+    assert.equal(quote.credits_available, 100);
+    assert.equal((await success(await client.request('GET', '/api/v1/credits'), CreditsSchema)).total, 100);
     runBody = { buy_box_id: buyBoxId, candidates };
     const response = await client.request('POST', '/api/v1/enrichment/run', {
       body: runBody, headers: { 'Idempotency-Key': 'run-1' },
@@ -163,7 +188,14 @@ test('browser session completes the core loop and revocation applies directly at
   await t.test('company, evaluations, review queue, credits, and CSV export', async () => {
     assert.ok(run);
     const company = await success(await client.request('GET', `/api/v1/companies/${run.companies[0]}`), CompanySchema);
-    assert.ok(company.citations.some((citation) => citation.data_quality_status === 'verified_filing'));
+    assert.equal(company.display_name, 'ACME HVAC LLC');
+    assert.equal(company.links.length, 3);
+    assert.deepEqual([...new Set(company.citations.map((citation) => citation.source_system))].sort(), ['fl_dbpr', 'fl_sunbiz', 'sam']);
+    for (const citation of company.citations) {
+      assert.equal(citation.data_quality_status, 'verified_filing');
+      assert.ok(citation.source_ref);
+      assert.ok(citation.row_key);
+    }
     const evaluations = await success(await client.request('GET', `/api/v1/buy-boxes/${buyBoxId}/evaluations`), EvaluationsSchema);
     assert.equal(evaluations.evaluations.length, 1);
     const revenue = evaluations.evaluations[0]!.criteria_breakdown.find((criterion) => criterion.criterion === 'revenue_min_cents');
@@ -182,6 +214,7 @@ test('browser session completes the core loop and revocation applies directly at
     assert.equal(exported.headers.get('Content-Disposition'), null);
     const csv = await exported.text();
     assert.match(csv, /revenue_cents__data_quality_status/);
+    assert.match(csv, /ACME HVAC LLC/);
     assert.match(csv, /verified_filing/);
     assert.match(csv, /missing/);
   });

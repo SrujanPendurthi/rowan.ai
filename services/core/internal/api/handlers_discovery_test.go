@@ -170,6 +170,31 @@ func TestDiscoveryCandidatesApplyOnlyCitedFilters(t *testing.T) {
 	}
 }
 
+func TestDiscoveryCandidatesWithOnlyNonPostalStates(t *testing.T) {
+	e := newEnv(t)
+	ws := e.workspace(ledger.Solo)
+	_, token := e.key(ws, 1000, 100)
+	box := discoveryBuyBox(t, e, token, "box", cand{"states_in": []string{" Florida ", "F", "1!"}})
+	loadDiscoveryEntities(t, e,
+		discoveryEntity("sam", "Postal State LLC", "FL", "", "", ""),
+		discoveryEntity("sam", "Matching Legacy State LLC", "florida", "", "", ""),
+		discoveryEntity("sam", "Other Legacy State LLC", "Nevada", "", "", ""),
+		discoveryEntity("sam", "Unknown State LLC", "", "", "", ""),
+	)
+	page := discoveryPage(t, e, token, cand{"buy_box_id": box})
+	if len(page.Candidates) != 2 || page.NextCursor != nil ||
+		!slices.Equal(page.FilteredBy, []string{"states_in"}) || !slices.Equal(page.Unverified, []string{"states_in"}) {
+		t.Fatalf("page = %+v", page)
+	}
+	legacy, unknown := page.Candidates[0], page.Candidates[1]
+	if legacy.Name != "Matching Legacy State LLC" ||
+		!slices.Equal(legacy.Criteria, []registry.SearchCriterion{{Criterion: "states_in", Status: evaluate.StatusMet, DataQualityStatus: quality.VerifiedFiling}}) ||
+		unknown.Name != "Unknown State LLC" ||
+		!slices.Equal(unknown.Criteria, []registry.SearchCriterion{{Criterion: "states_in", Status: evaluate.StatusUnverified, DataQualityStatus: quality.Missing}}) {
+		t.Fatalf("candidates = %+v", page.Candidates)
+	}
+}
+
 func TestDiscoveryCandidatesKeysetAndScope(t *testing.T) {
 	e := newEnv(t)
 	ws, _, token := e.tenant(ledger.Solo)

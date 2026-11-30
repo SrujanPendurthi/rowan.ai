@@ -395,6 +395,18 @@ func candidateQuery(p SearchParams, criteria evaluate.Criteria, cursor searchCur
 		COALESCE(e.license_type,''), e.entity, e.file_name, e.loaded_at` + from + order, args
 }
 
+const candidateFlagsQuery = `SELECT e.public_id::text,
+		CASE WHEN EXISTS (
+			SELECT 1 FROM registry_signals s WHERE (s.source_system, s.external_ref) = (e.source_system, e.external_ref)
+			AND s.observed_at BETWEEN $2 AND $3
+		) THEN 'own_record' WHEN EXISTS (
+			SELECT 1 FROM registry_entities other JOIN registry_signals s USING (source_system, external_ref)
+			WHERE ` + samePublicName + ` AND s.observed_at BETWEEN $2 AND $3
+		) THEN 'name_match' ELSE 'none' END,
+		EXISTS (SELECT 1 FROM source_records r WHERE r.workspace_id=$4
+			AND (r.source_system, r.external_ref) = (e.source_system, e.external_ref))
+		FROM unnest($1::text[]) AS page(id) JOIN registry_entities e ON e.public_id = page.id::uuid`
+
 func setCandidateFlags(ctx context.Context, tx pgx.Tx, candidates []SearchCandidate, workspaceID string, start, end time.Time) error {
 	if len(candidates) == 0 {
 		return nil
@@ -405,18 +417,7 @@ func setCandidateFlags(ctx context.Context, tx pgx.Tx, candidates []SearchCandid
 		ids[i] = candidates[i].RegistryID
 		byID[ids[i]] = &candidates[i]
 	}
-	rows, err := tx.Query(ctx, `SELECT e.public_id::text,
-		CASE WHEN EXISTS (
-			SELECT 1 FROM registry_signals s WHERE (s.source_system, s.external_ref) = (e.source_system, e.external_ref)
-			AND s.observed_at BETWEEN $2 AND $3
-		) THEN 'own_record' WHEN EXISTS (
-			SELECT 1 FROM registry_entities other JOIN registry_signals s USING (source_system, external_ref)
-			WHERE `+samePublicName+` AND s.observed_at BETWEEN $2 AND $3
-		) THEN 'name_match' ELSE 'none' END,
-		EXISTS (SELECT 1 FROM source_records r WHERE r.workspace_id=$4
-			AND (r.source_system, r.external_ref) = (e.source_system, e.external_ref))
-		FROM unnest($1::text[]) AS page(id) JOIN registry_entities e ON e.public_id = page.id::uuid`,
-		ids, start, end, workspaceID)
+	rows, err := tx.Query(ctx, candidateFlagsQuery, ids, start, end, workspaceID)
 	if err != nil {
 		return fmt.Errorf("query candidate flags: %w", err)
 	}
