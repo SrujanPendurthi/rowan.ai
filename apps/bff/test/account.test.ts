@@ -9,6 +9,7 @@ import pg from 'pg';
 import { z } from 'zod';
 import { AccountLimiter } from '../src/auth/limiter.ts';
 import { createSession } from '../src/auth/sessions.ts';
+import { hashPassword } from '../src/auth/password.ts';
 import { hashToken } from '../src/auth/tokens.ts';
 import { loadConfig } from '../src/config.ts';
 import { newTestDB } from './helpers/db.ts';
@@ -333,6 +334,7 @@ test('a login that checked the old password cannot start a session after a reset
   const pool = await newTestDB(t);
   const config = mailConfig(await mailDirectory(t));
   const gate = gated(pool, (sql) => sql.includes('INSERT INTO api_keys'));
+  t.after(() => gate.release());
   const client = await startApp(t, { pool: gate.pool, config, now: () => start });
   // Signup uses a dedicated connection, so only the later login insert is held.
   await signup(client);
@@ -350,23 +352,49 @@ test('a login that checked the old password cannot start a session after a reset
 test('a busy reset attempt leaves its token usable', { timeout: 30_000 }, async (t) => {
   const pool = await newTestDB(t);
   const config = mailConfig(await mailDirectory(t));
-  const gate = gated(pool, (sql) => sql.includes('FROM account_tokens AS t JOIN users'));
-  const client = await startApp(t, { pool: gate.pool, config, now: () => start });
+  // Hold the single hash slot at a known point.
+  const entered = Promise.withResolvers<void>();
+  const open = Promise.withResolvers<void>();
+  t.after(() => open.resolve());
+  const client = await startApp(t, {
+    pool, config, now: () => start,
+    hashPassword: async (value) => {
+      entered.resolve();
+      await open.promise;
+      return hashPassword(value);
+    },
+  });
   const other = 'second@example.com';
   await signup(client);
   await signup(client, other);
   const held = await plant(pool, await userId(pool, email));
   const waiting = await plant(pool, await userId(pool, other));
   const running = post(client, 'reset', { token: held, password: replacement });
-  await gate.entered;
+  await entered.promise;
   const busy = await post(client, 'reset', { token: waiting, password: replacement });
   assert.equal(busy.status, 429);
   assert.equal(busy.headers.get('retry-after'), '1');
   assert.equal(await tokenRows(pool, waiting), 1);
-  gate.release();
+  open.resolve();
   assert.equal((await running).status, 200);
   assert.equal((await post(client, 'reset', { token: waiting, password: replacement })).status, 200);
   assert.equal(await tokenRows(pool, waiting), 0);
+});
+
+test('a pending bogus token lookup does not block a valid reset', { timeout: 30_000 }, async (t) => {
+  const pool = await newTestDB(t);
+  const config = mailConfig(await mailDirectory(t));
+  // The gate holds the first lookup, which is the bogus one.
+  const gate = gated(pool, (sql) => sql.includes('FROM account_tokens AS t JOIN users'));
+  t.after(() => gate.release());
+  const client = await startApp(t, { pool: gate.pool, config, now: () => start });
+  await signup(client);
+  const token = await plant(pool, await userId(pool, email));
+  const bogus = post(client, 'reset', { token: randomBytes(32).toString('base64url'), password: replacement });
+  await gate.entered;
+  assert.equal((await post(client, 'reset', { token, password: replacement })).status, 200);
+  gate.release();
+  await invalid(await bogus);
 });
 
 test('a rate-limited reset attempt leaves its token usable', { timeout: 60_000 }, async (t) => {

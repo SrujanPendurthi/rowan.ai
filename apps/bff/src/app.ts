@@ -9,7 +9,8 @@ import type { Config } from './config.ts';
 import type { Mailer } from './mail.ts';
 import { BadRequestError, checkOrigin, PayloadTooLargeError, sendError, sendJSON } from './http.ts';
 
-export type Deps = { pool: pg.Pool; config: Config; now?: () => Date; fetch?: typeof fetch; mailer?: Mailer; mailTimeoutMs?: number };
+export type Deps = { pool: pg.Pool; config: Config; now?: () => Date; fetch?: typeof fetch; mailer?: Mailer; mailTimeoutMs?: number;
+  hashPassword?: (password: string) => Promise<string> };
 
 type Route = {
   method: string;
@@ -59,7 +60,8 @@ export function createApp(deps: Deps): http.RequestListener {
     // Start the cache lifetime when the shared check settles.
     readinessExpiresAt = Infinity;
     readiness = isReady(deps).then((ok) => {
-      readinessExpiresAt = now().getTime() + readinessTtlMs;
+      // Only a success is reused. A failure is retried by the next probe.
+      readinessExpiresAt = ok ? now().getTime() + readinessTtlMs : 0;
       return ok;
     });
     return readiness;

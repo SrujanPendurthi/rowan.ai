@@ -28,6 +28,7 @@ function rateLimited(res: ServerResponse, wait: number): boolean {
 export function accountRoutes(deps: Deps) {
   const mailer = deps.config.mail.mode === 'off' ? undefined : deps.mailer ?? createMailer(deps.config);
   const now = deps.now ?? (() => new Date());
+  const hash = deps.hashPassword ?? hashPassword;
   const sendTimeoutMs = deps.mailTimeoutMs ?? defaultSendTimeoutMs;
   const resetEmails = new AccountLimiter(5);
   let hashing = false;
@@ -80,21 +81,22 @@ export function accountRoutes(deps: Deps) {
     let userId: string | undefined;
     let passwordHash: string | undefined;
     if (newPassword !== undefined) {
-      // Reserve the single reset hash slot before looking up the token.
+      // Look the token up first, so bogus tokens never take the hash slot.
+      const candidate = (await deps.pool.query<{ user_id: string; email: string }>(
+        `SELECT t.user_id, lower(u.email) AS email
+         FROM account_tokens AS t JOIN users AS u ON u.id = t.user_id
+         WHERE t.token_hash = $1 AND t.purpose = $2 AND t.expires_at > $3`,
+        [tokenHash, purpose, now()],
+      )).rows[0];
+      if (!candidate) return 'invalid';
+      // Check and set with no await between them. A busy attempt is not charged and keeps its token.
       if (hashing) return 1;
       hashing = true;
       try {
-        const candidate = (await deps.pool.query<{ user_id: string; email: string }>(
-          `SELECT t.user_id, lower(u.email) AS email
-           FROM account_tokens AS t JOIN users AS u ON u.id = t.user_id
-           WHERE t.token_hash = $1 AND t.purpose = $2 AND t.expires_at > $3`,
-          [tokenHash, purpose, now()],
-        )).rows[0];
-        if (!candidate) return 'invalid';
         const wait = resetEmails.take(candidate.email, now());
         if (wait) return wait;
         userId = candidate.user_id;
-        passwordHash = await hashPassword(newPassword);
+        passwordHash = await hash(newPassword);
       } finally {
         hashing = false;
       }

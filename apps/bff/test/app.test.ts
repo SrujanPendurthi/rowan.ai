@@ -99,6 +99,27 @@ test('concurrent readiness probes share one query and reuse the result for one s
   assert.equal(fetchCore.mock.callCount(), 2);
 });
 
+test('a failed readiness result is not reused once it settles', async (t) => {
+  const pool = new pg.Pool();
+  t.after(() => pool.end());
+  const queryDatabase = t.mock.method(pool, 'query', async () => ({
+    command: 'SELECT', rowCount: 1, oid: 0, fields: [], rows: [],
+  }) as pg.QueryResult);
+  let status = 503;
+  const client = await startApp(t, {
+    pool, config: loadConfig(env), now: () => new Date(0),
+    fetch: async () => new Response(null, { status }),
+  });
+  const down = await client.request('GET', '/readyz', { origin: null });
+  assert.equal(down.status, 503);
+  await down.text();
+  // The clock has not moved, so only a reused result would still be 503.
+  status = 200;
+  const up = await client.request('GET', '/readyz', { origin: null });
+  assert.equal(up.status, 200);
+  assert.equal(queryDatabase.mock.callCount(), 2);
+});
+
 test('a readiness query can reject after the probe times out', { timeout: 5000 }, async (t) => {
   const pool = new pg.Pool();
   t.after(() => pool.end());
