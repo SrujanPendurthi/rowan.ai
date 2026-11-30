@@ -8,10 +8,10 @@ import (
 )
 
 type candidateJSON struct {
-	Ref       string            `json:"ref"`
-	LegalName string            `json:"legal_name"`
-	State     string            `json:"state"`
-	IDs       map[string]string `json:"ids"`
+	Ref       string              `json:"ref"`
+	LegalName string              `json:"legal_name"`
+	State     string              `json:"state"`
+	IDs       enrich.CandidateIDs `json:"ids"`
 }
 
 func toCandidates(in []candidateJSON) []enrich.Candidate {
