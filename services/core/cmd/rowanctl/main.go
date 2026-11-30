@@ -1,4 +1,4 @@
-// Command rowanctl seeds workspaces, API keys, and credits. DATABASE_URL selects the database.
+// Command rowanctl administers Rowan. DATABASE_URL selects the database.
 package main
 
 import (
@@ -23,6 +23,8 @@ const usage = `usage:
   rowanctl key create --workspace ID --cap CREDITS --rate PER_MINUTE [--label LABEL]
   rowanctl credits grant-period --workspace ID --period YYYY-MM-01
   rowanctl credits topup --workspace ID --credits N
+  rowanctl billing unprocessed [--limit N]
+  rowanctl billing retry --event ID
   rowanctl load sam|sunbiz-corp|sunbiz-events|dbpr FILE
   rowanctl fetch dbpr
   rowanctl fetch sam --month MM/YYYY   (needs SAM_API_KEY)
@@ -41,13 +43,17 @@ func main() {
 		return
 	}
 	ctx := context.Background()
+	isBilling := len(os.Args) >= 2 && os.Args[1] == "billing"
 	pool, err := db.Open(ctx, os.Getenv("DATABASE_URL"))
 	if err != nil {
+		if isBilling {
+			log.Fatal("rowanctl: could not connect to billing database")
+		}
 		log.Fatal(err)
 	}
 	defer pool.Close()
-	// Retention must never migrate, including during a dry run.
-	if len(os.Args) < 2 || os.Args[1] != "retention" {
+	// Billing and retention operate on an already migrated database.
+	if !isBilling && (len(os.Args) < 2 || os.Args[1] != "retention") {
 		if err := db.Migrate(ctx, pool); err != nil {
 			log.Fatal(err)
 		}
@@ -63,6 +69,8 @@ func run(ctx context.Context, pool *pgxpool.Pool, args []string, out io.Writer, 
 		return errors.New(usage)
 	}
 	switch args[0] {
+	case "billing":
+		return billingCmd(ctx, pool, args[1:], out, now)
 	case "retention":
 		return retentionCmd(ctx, pool, args[1:], out)
 	case "load":

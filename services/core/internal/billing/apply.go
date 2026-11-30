@@ -79,11 +79,11 @@ func (p *stripeProcessor) Process(ctx context.Context, tx pgx.Tx, event Event) e
 	case "customer.subscription.created", "customer.subscription.updated", "customer.subscription.deleted":
 		return p.subscription(ctx, tx, env, event.Type)
 	case "invoice.paid":
-		return p.invoice(ctx, tx, env)
+		return p.invoice(ctx, tx, env, event.operatorRetry)
 	case "invoice.payment_failed":
 		return issuePaymentFailed
 	case "checkout.session.completed", "checkout.session.async_payment_succeeded":
-		return p.checkout(ctx, tx, env)
+		return p.checkout(ctx, tx, env, event.operatorRetry)
 	case "charge.refunded", "refund.created", "refund.updated", "refund.failed":
 		return issueRefund
 	case "credit_note.created", "credit_note.updated", "credit_note.voided":
@@ -93,7 +93,7 @@ func (p *stripeProcessor) Process(ctx context.Context, tx pgx.Tx, event Event) e
 	}
 }
 
-func (p *stripeProcessor) checkout(ctx context.Context, tx pgx.Tx, env stripeEvent) error {
+func (p *stripeProcessor) checkout(ctx context.Context, tx pgx.Tx, env stripeEvent, operatorRetry bool) error {
 	var session stripeCheckout
 	if err := json.Unmarshal(env.Data.Object, &session); err != nil || !validStripeID(session.ID, "cs_") {
 		return issueMalformed
@@ -126,14 +126,14 @@ func (p *stripeProcessor) checkout(ctx context.Context, tx pgx.Tx, env stripeEve
 	if err != nil {
 		return err
 	}
-	claimed, err := claimGrant(ctx, tx, workspace, session.PaymentIntent, "topup", pack.credits)
+	claimed, err := claimGrant(ctx, tx, workspace, session.PaymentIntent, "topup", pack.credits, operatorRetry)
 	if err != nil || !claimed {
 		return err
 	}
 	return ledger.GrantTopupTx(ctx, tx, workspace, pack.credits, time.Unix(env.Created, 0))
 }
 
-func (p *stripeProcessor) invoice(ctx context.Context, tx pgx.Tx, env stripeEvent) error {
+func (p *stripeProcessor) invoice(ctx context.Context, tx pgx.Tx, env stripeEvent, operatorRetry bool) error {
 	var invoice stripeInvoice
 	if err := json.Unmarshal(env.Data.Object, &invoice); err != nil || !validStripeID(invoice.ID, "in_") {
 		return issueMalformed
@@ -177,7 +177,7 @@ func (p *stripeProcessor) invoice(ctx context.Context, tx pgx.Tx, env stripeEven
 	if err != nil {
 		return err
 	}
-	claimed, err := claimGrant(ctx, tx, workspace, invoice.ID, "period", purchased.credits)
+	claimed, err := claimGrant(ctx, tx, workspace, invoice.ID, "period", purchased.credits, operatorRetry)
 	if err != nil || !claimed {
 		return err
 	}
@@ -257,7 +257,7 @@ func unitDecimal(value string) bool {
 	return whole == "1" && (!hasPoint || (fraction != "" && strings.Trim(fraction, "0") == ""))
 }
 
-func claimGrant(ctx context.Context, tx pgx.Tx, workspace, source, kind string, credits int64) (bool, error) {
+func claimGrant(ctx context.Context, tx pgx.Tx, workspace, source, kind string, credits int64, operatorRetry bool) (bool, error) {
 	result, err := tx.Exec(ctx, `INSERT INTO billing_grants(source_id, workspace_id, kind, credits)
 		VALUES ($1,$2,$3,$4) ON CONFLICT (source_id) DO NOTHING`, source, workspace, kind, credits)
 	if err != nil {
@@ -265,6 +265,11 @@ func claimGrant(ctx context.Context, tx pgx.Tx, workspace, source, kind string, 
 	}
 	if result.RowsAffected() == 1 {
 		return true, nil
+	}
+	if operatorRetry {
+		// Another delivery can grant the same source after the operator retry
+		// checks it. Roll back even the account link when that happens.
+		return false, ErrEventAlreadyGranted
 	}
 	var matches bool
 	err = tx.QueryRow(ctx, `SELECT workspace_id=$2 AND kind=$3 FROM billing_grants WHERE source_id=$1`, source, workspace, kind).Scan(&matches)

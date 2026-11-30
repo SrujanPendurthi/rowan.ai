@@ -21,7 +21,7 @@ The server migrates the database on start. `ROWAN_PROVIDER=fake` returns zero hi
 
 ## Seed
 
-`rowanctl` reads `DATABASE_URL`. Each command prints the IDs it created.
+`rowanctl` reads `DATABASE_URL`. Workspace and key creation commands print the IDs they create.
 
 ```sh
 go run ./services/core/cmd/rowanctl workspace create --name acme --tier solo        # prints workspace_id
@@ -133,6 +133,37 @@ Local fakes can set `ROWAN_STRIPE_API_BASE_URL` on the core to a loopback origin
 Keep retired price IDs in `ROWAN_STRIPE_PRICES` until no unprocessed event references them. Configured mappings also populate the offer list.
 
 If checkout reports `billing_customer_needs_review`, reconcile the pending customer creation before retrying. Rowan stops reusing an unresolved customer creation key after 23 hours because Stripe can prune keys after 24 hours.
+
+If checkout reports `billing_checkout_needs_review`, reconcile the unresolved subscription checkout in Stripe before starting another one. Rowan stops replaying an unresolved create key after 23 hours. A completed checkout can block replacements while Rowan waits for billing events to confirm the subscription state. Reconcile any outstanding Stripe subscription checkout sessions from before migration `0013` before enabling checkout with the new core.
+
+### Reconcile billing events
+
+Run these commands against the core's migrated database. Retry uses the same `ROWAN_STRIPE_PRICES` mapping as the core, including historical prices referenced by the event.
+
+```sh
+rowanctl billing unprocessed --limit 50
+rowanctl billing retry --event evt_EXAMPLE
+```
+
+`unprocessed` emits one JSON object per event with its ID, type, UTC receipt time, status, and error code. It includes pending and acknowledged-but-flagged events, newest first. The limit defaults to 50 and accepts 1–500.
+
+`retry` applies the stored, verified snapshot through the webhook processor and prints `processed`, `pending`, or `flagged`. Pending and flagged outcomes include the current reason. A completed event with no flag or a source that already granted credits returns an error and leaves billing state intact. Flagged events require an explicit retry. Retry after resolving the cause, since the stored snapshot stays the same.
+
+| Error code | Meaning and operator action |
+|---|---|
+| Empty | Event is pending with no recorded error. Retry if it stays pending. |
+| `processing_failed` | Processing rolled back. Check core and database health, then retry. |
+| `missing_workspace_link` | The Stripe customer has no workspace link. Verify ownership and reconcile the link. Maintenance can retry after linkage. |
+| `workspace_not_found`, `workspace_link_mismatch` | The workspace is missing or the customer and metadata disagree. Verify customer ownership and reconcile the records before retrying. |
+| `foreign_stripe_account`, `unsupported_stripe_version`, `invalid_billing_object` | The account, snapshot version, or object failed validation. Check the direct-account endpoint, API version, and event in Stripe. Have Stripe deliver a valid event. |
+| `unknown_billing_price` | The price has no applicable mapping. Confirm its tier or pack, add the historical price to the mapping, then retry. |
+| `ambiguous_invoice_lines`, `unsupported_billing_quantity`, `paid_invoice_needs_review` | The invoice or subscription needs manual review. Compare the paid amount, service period, quantity, and recurring line with the expected offer. |
+| `period_already_granted` | The Stripe service period overlaps an existing grant or a manual allocation already supplied credits. Compare the ledger and invoice before any adjustment. |
+| `invoice_payment_failed` | Payment failed. Check payment status in Stripe and wait for a qualifying paid invoice. |
+| `proration_needs_review` | An invoice included proration. Check the plan change and ledger. A qualifying recurring line may already have granted credits. |
+| `cancellation_needs_review` | Stripe reported a cancellation. Verify the subscription and paid-through date. Existing credits and paid periods remain in place. |
+| `credit_note_needs_review`, `refund_needs_review`, `dispute_needs_review` | Stripe reported a financial adjustment. Reconcile the amount and decide whether a manual adjustment is needed. Rowan does not claw back credits. |
+| `unknown_billing_error` | The stored reason is unrecognized. Check core health and investigate using the event ID. |
 
 ## BFF
 

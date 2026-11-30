@@ -29,6 +29,8 @@ var (
 type Event struct {
 	ID, Type string
 	Payload  []byte
+
+	operatorRetry bool
 }
 
 // Processor applies an event's effects using the supplied transaction.
@@ -139,19 +141,45 @@ func (i *Intake) store(ctx context.Context, event Event, now time.Time) error {
 }
 
 func (i *Intake) process(ctx context.Context, id string) error {
+	out, err := i.processEvent(ctx, id, false)
+	if err == nil && out.Reason == string(issueMissingLink) {
+		return issueMissingLink
+	}
+	return err
+}
+
+func (i *Intake) processEvent(ctx context.Context, id string, explicit bool) (RetryOutcome, error) {
+	out := RetryOutcome{ID: id, Status: "processed"}
 	var issue eventIssue
 	var previous string
 	err := db.InTx(ctx, i.pool, func(tx pgx.Tx) error {
-		event := Event{ID: id}
-		// Read the original payload under the lock, including after a crash or retry.
-		err := tx.QueryRow(ctx, `SELECT type, raw_payload, COALESCE(error,'') FROM billing_events
-			WHERE event_id=$1 AND processed_at IS NULL FOR UPDATE`, id).
-			Scan(&event.Type, &event.Payload, &previous)
+		event := Event{ID: id, operatorRetry: explicit}
+		var processed bool
+		// Automatic deliveries only process pending events. Explicit retries
+		// also lock flagged events so grant checks and processing are atomic.
+		err := tx.QueryRow(ctx, `SELECT type, raw_payload, COALESCE(error,''), processed_at IS NOT NULL
+			FROM billing_events WHERE event_id=$1 AND ($2 OR processed_at IS NULL) FOR UPDATE`, id, explicit).
+			Scan(&event.Type, &event.Payload, &previous, &processed)
 		if errors.Is(err, pgx.ErrNoRows) {
+			if explicit {
+				return ErrEventNotFound
+			}
 			return nil // The concurrent winner already committed.
 		}
 		if err != nil {
 			return err
+		}
+		if explicit {
+			granted, err := eventHasGrant(ctx, tx, event)
+			if err != nil {
+				return err
+			}
+			if granted {
+				return ErrEventAlreadyGranted
+			}
+			if processed && previous == "" {
+				return ErrEventAlreadyProcessed
+			}
 		}
 		if err := i.apply(ctx, tx, event); err != nil && !errors.As(err, &issue) {
 			return err
@@ -172,13 +200,23 @@ func (i *Intake) process(ctx context.Context, id string) error {
 				slog.Warn("billing event needs attention", "reason", issue.Error())
 			}
 		}
-		if issue == issueMissingLink {
-			return issue
+		switch issue {
+		case "":
+		case issueMissingLink:
+			out.Status = "pending"
+		default:
+			out.Status = "flagged"
 		}
-		return nil
+		out.Reason = string(issue)
+		return out, nil
+	}
+	for _, refusal := range []error{ErrEventNotFound, ErrEventAlreadyGranted, ErrEventAlreadyProcessed} {
+		if errors.Is(err, refusal) {
+			return RetryOutcome{}, refusal
+		}
 	}
 	if !errors.Is(err, errProcessEvent) {
-		return errEventTransaction
+		return RetryOutcome{}, errEventTransaction
 	}
 	// The failed transaction rolled back before recording a safe error. A
 	// successful concurrent retry clears it or makes this update a no-op.
@@ -187,9 +225,9 @@ func (i *Intake) process(ctx context.Context, id string) error {
 	if _, err := i.pool.Exec(recordCtx, `UPDATE billing_events SET error=$2
 		WHERE event_id=$1 AND processed_at IS NULL AND (error IS NULL OR error<>$3)`,
 		id, "processing_failed", string(issueMissingLink)); err != nil {
-		return errRecordEventError
+		return RetryOutcome{}, errRecordEventError
 	}
-	return errProcessEvent
+	return RetryOutcome{}, errProcessEvent
 }
 
 func (i *Intake) apply(ctx context.Context, tx pgx.Tx, event Event) (err error) {
@@ -201,6 +239,9 @@ func (i *Intake) apply(ctx context.Context, tx pgx.Tx, event Event) (err error) 
 	}()
 	if i.processor != nil {
 		if err := i.processor.Process(ctx, tx, event); err != nil {
+			if errors.Is(err, ErrEventAlreadyGranted) {
+				return ErrEventAlreadyGranted
+			}
 			if issue, ok := err.(eventIssue); ok {
 				return issue
 			}

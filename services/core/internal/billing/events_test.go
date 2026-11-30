@@ -96,3 +96,30 @@ func TestRetryAfterCrashBetweenInsertAndProcess(t *testing.T) {
 		t.Fatalf("processor calls = %d, want 1", calls)
 	}
 }
+
+func TestFlaggedEventRequiresExplicitRetry(t *testing.T) {
+	f := newBillingFixture(t)
+	const id = "evt_unknown_price"
+	obj := checkout(f.workspace, "payment", "paid")
+	noPrices, err := ParseProcessorConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	configured := f.intake
+	f.intake = NewIntake(f.pool, []string{"fake_secret"}, NewProcessor(noPrices, func() time.Time { return billingNow }))
+	f.deliver(id, "checkout.session.completed", billingNow, obj, nil)
+	f.outcome(id, issueUnknownPrice, true)
+
+	f.intake = configured
+	f.deliver(id, "checkout.session.completed", billingNow, obj, nil)
+	f.outcome(id, issueUnknownPrice, true)
+	billingValue(f, 0, `SELECT count(*) FROM billing_grants`)
+
+	out, err := f.intake.Retry(t.Context(), id)
+	if err != nil || out.Status != "processed" || out.Reason != "" {
+		t.Fatalf("explicit retry outcome %+v, error %v", out, err)
+	}
+	f.outcome(id, "", true)
+	billingValue(f, 1, `SELECT count(*) FROM billing_grants`)
+	f.invariants()
+}
