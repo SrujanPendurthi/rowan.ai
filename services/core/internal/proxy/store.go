@@ -28,7 +28,7 @@ func Recompute(ctx context.Context, tx pgx.Tx, canonicalID string, now time.Time
 		FROM registry_signals s
 		JOIN source_records r ON (r.source_system, r.external_ref) = (s.source_system, s.external_ref)
 		JOIN entity_merge_links l ON l.source_record_id = r.id AND l.status = 'active'
-		WHERE l.canonical_company_id = $1 ORDER BY s.observed_at, s.id`, canonicalID)
+		WHERE l.canonical_company_id = $1 AND NOT (`+db.RestrictedSignal+`) ORDER BY s.observed_at, s.id`, canonicalID)
 	if err != nil {
 		return Summary{}, fmt.Errorf("load proxy signals: %w", err)
 	}

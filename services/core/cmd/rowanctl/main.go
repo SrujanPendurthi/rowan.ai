@@ -25,7 +25,10 @@ const usage = `usage:
   rowanctl credits topup --workspace ID --credits N
   rowanctl load sam|sunbiz-corp|sunbiz-events|dbpr FILE
   rowanctl fetch dbpr
-  rowanctl fetch sam --month MM/YYYY   (needs SAM_API_KEY)`
+  rowanctl fetch sam --month MM/YYYY   (needs SAM_API_KEY)
+  rowanctl retention sessions --older-than DURATION [--dry-run | --apply]
+  rowanctl retention idempotency --older-than DURATION [--dry-run | --apply]
+  rowanctl retention restricted-sam [--dry-run | --apply]`
 
 func main() {
 	ctx := context.Background()
@@ -34,8 +37,11 @@ func main() {
 		log.Fatal(err)
 	}
 	defer pool.Close()
-	if err := db.Migrate(ctx, pool); err != nil {
-		log.Fatal(err)
+	// Retention must never migrate, including during a dry run.
+	if len(os.Args) < 2 || os.Args[1] != "retention" {
+		if err := db.Migrate(ctx, pool); err != nil {
+			log.Fatal(err)
+		}
 	}
 	if err := run(ctx, pool, os.Args[1:], os.Stdout, time.Now); err != nil {
 		fmt.Fprintln(os.Stderr, "rowanctl:", err)
@@ -48,6 +54,8 @@ func run(ctx context.Context, pool *pgxpool.Pool, args []string, out io.Writer, 
 		return errors.New(usage)
 	}
 	switch args[0] {
+	case "retention":
+		return retentionCmd(ctx, pool, args[1:], out)
 	case "load":
 		return loadCmd(ctx, pool, args[1:], out, now)
 	case "fetch":

@@ -131,9 +131,10 @@ func resolve(ctx context.Context, tx pgx.Tx, in SourceRecordInput, now time.Time
 	}
 	var recordID string
 	var oldHash []byte
-	err = tx.QueryRow(ctx, `SELECT id::text,content_hash FROM source_records
+	var wasRestricted bool
+	err = tx.QueryRow(ctx, `SELECT id::text,content_hash,payload @> '{"restricted_sam":true}' FROM source_records
 		WHERE workspace_id=$1 AND source_system=$2 AND external_ref=$3 FOR UPDATE`,
-		in.WorkspaceID, in.SourceSystem, in.ExternalRef).Scan(&recordID, &oldHash)
+		in.WorkspaceID, in.SourceSystem, in.ExternalRef).Scan(&recordID, &oldHash, &wasRestricted)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return ResolveResult{}, fmt.Errorf("find source record: %w", err)
 	}
@@ -151,6 +152,11 @@ func resolve(ctx context.Context, tx pgx.Tx, in SourceRecordInput, now time.Time
 		if linked {
 			if err := replaceCitations(ctx, tx, recordID, result.CanonicalID, in.Citations); err != nil {
 				return ResolveResult{}, err
+			}
+			if wasRestricted {
+				if err := RefreshDisplayName(ctx, tx, result.CanonicalID, now); err != nil {
+					return ResolveResult{}, err
+				}
 			}
 			if err := evaluate.ReevaluateCompany(ctx, tx, result.CanonicalID, now); err != nil {
 				return ResolveResult{}, fmt.Errorf("reevaluate updated record: %w", err)

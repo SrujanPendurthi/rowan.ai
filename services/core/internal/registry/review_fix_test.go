@@ -54,6 +54,10 @@ func TestSAMNPDYRemovesExistingRow(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM registry_entities WHERE external_ref='ABCDEF123456'`).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("row remains: n=%d err=%v", n, err)
 	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM registry_suppressions
+		WHERE source_system='sam' AND external_ref IN ('ABCDEF123456','HIDDEN123456')`).Scan(&n); err != nil || n != 2 {
+		t.Fatalf("suppression markers = %d, err=%v", n, err)
+	}
 	recs, err := (&Provider{Pool: pool}).Lookup(ctx, enrich.Candidate{Ref: "c", IDs: map[string]string{"uei": "ABCDEF123456"}, LegalName: "ACME HVAC LLC"})
 	if err != nil || len(recs) != 0 {
 		t.Fatalf("recs=%v err=%v", recs, err)

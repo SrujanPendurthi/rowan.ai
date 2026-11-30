@@ -83,6 +83,15 @@ type change struct {
 
 func loadBatch(ctx context.Context, pool *pgxpool.Pool, meta LoadMeta, entities []Entity, diff Diff) (stats LoadStats, err error) {
 	err = db.InTx(ctx, pool, func(tx pgx.Tx) error {
+		if err := db.LockRegistryLoad(ctx, tx); err != nil {
+			return fmt.Errorf("lock registry load: %w", err)
+		}
+		if slices.ContainsFunc(entities, func(e Entity) bool { return e.SourceSystem == "sam" }) {
+			// Serialize SAM loads so public rows and tombstones cannot cross.
+			if _, err := tx.Exec(ctx, "LOCK TABLE registry_suppressions IN SHARE ROW EXCLUSIVE MODE"); err != nil {
+				return fmt.Errorf("lock registry suppressions: %w", err)
+			}
+		}
 		stored, err := readStored(ctx, tx, entities)
 		if err != nil {
 			return err
@@ -94,7 +103,7 @@ func loadBatch(ctx context.Context, pool *pgxpool.Pool, meta LoadMeta, entities 
 		for i, e := range entities {
 			last[entityKey{e.SourceSystem, e.ExternalRef}] = i
 		}
-		var deleteSources, deleteRefs []string
+		var deleteSources, deleteRefs, suppressed, public []string
 		for i, e := range entities {
 			if last[entityKey{e.SourceSystem, e.ExternalRef}] != i {
 				stats.Skipped++
@@ -104,6 +113,9 @@ func loadBatch(ctx context.Context, pool *pgxpool.Pool, meta LoadMeta, entities 
 				stats.Skipped++
 				if strings.TrimSpace(e.ExternalRef) != "" {
 					deleteSources, deleteRefs = append(deleteSources, e.SourceSystem), append(deleteRefs, e.ExternalRef)
+					if e.SourceSystem == "sam" {
+						suppressed = append(suppressed, e.ExternalRef)
+					}
 				}
 				continue
 			}
@@ -112,6 +124,9 @@ func loadBatch(ctx context.Context, pool *pgxpool.Pool, meta LoadMeta, entities 
 			if strings.TrimSpace(e.ExternalRef) == "" || strings.TrimSpace(e.Facts.LegalName) == "" || len(names) == 0 {
 				stats.Skipped++
 				continue
+			}
+			if e.SourceSystem == "sam" {
+				public = append(public, e.ExternalRef)
 			}
 			encoded, err := json.Marshal(e)
 			if err != nil {
@@ -157,6 +172,19 @@ func loadBatch(ctx context.Context, pool *pgxpool.Pool, meta LoadMeta, entities 
 			if _, err := tx.Exec(ctx, `DELETE FROM registry_entities WHERE (source_system, external_ref) IN
 				(SELECT * FROM unnest($1::text[], $2::text[]))`, deleteSources, deleteRefs); err != nil {
 				return fmt.Errorf("delete registry entities: %w", err)
+			}
+		}
+		if len(suppressed) > 0 {
+			if _, err := tx.Exec(ctx, `INSERT INTO registry_suppressions (source_system,external_ref,suppressed_at)
+				SELECT 'sam', ref, $2::timestamptz FROM unnest($1::text[]) AS refs(ref)
+				ON CONFLICT (source_system,external_ref) DO NOTHING`, suppressed, meta.LoadedAt); err != nil {
+				return fmt.Errorf("record SAM suppressions: %w", err)
+			}
+		}
+		if len(public) > 0 {
+			if _, err := tx.Exec(ctx, `DELETE FROM registry_suppressions
+				WHERE source_system='sam' AND external_ref=ANY($1::text[])`, public); err != nil {
+				return fmt.Errorf("clear public SAM suppressions: %w", err)
 			}
 		}
 		if len(changes) == 0 {

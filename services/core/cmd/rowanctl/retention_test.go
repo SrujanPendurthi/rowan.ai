@@ -1,0 +1,50 @@
+package main
+
+import (
+	"bytes"
+	"io"
+	"testing"
+	"time"
+
+	"rowan.ai/rowan/services/core/internal/testdb"
+)
+
+func TestRetentionRejectsAmbiguousOrMissingOptions(t *testing.T) {
+	for _, args := range [][]string{
+		{"retention"},
+		{"retention", "sessions", "--apply"},
+		{"retention", "sessions", "--older-than", "0s", "--apply"},
+		{"retention", "idempotency", "--older-than", "23h", "--apply"},
+		{"retention", "restricted-sam", "--older-than", "48h"},
+		{"retention", "restricted-sam", "--apply", "--dry-run"},
+		{"retention", "sessions", "--older-than", "24h", "unexpected"},
+	} {
+		if err := run(t.Context(), nil, args, io.Discard, time.Now); err == nil {
+			t.Errorf("%q: expected validation error", args)
+		}
+	}
+}
+
+func TestRetentionCLIIsDryByDefault(t *testing.T) {
+	pool := testdb.New(t)
+	ctx := t.Context()
+	if _, err := pool.Exec(ctx, `WITH ws AS (
+		INSERT INTO workspaces(name,tier) VALUES ('retention','solo') RETURNING id
+	) INSERT INTO idempotency_records(workspace_id,key,request_hash,state,created_at)
+		SELECT id,'old','hash','done',now()-interval '3 days' FROM ws`); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct {
+		flag, want string
+	}{{"", "{\"apply\":false,\"result\":1}\n"}, {"--dry-run", "{\"apply\":false,\"result\":1}\n"},
+		{"--apply", "{\"apply\":true,\"result\":1}\n"}, {"", "{\"apply\":false,\"result\":0}\n"}} {
+		var out bytes.Buffer
+		args := []string{"retention", "idempotency", "--older-than", "24h"}
+		if step.flag != "" {
+			args = append(args, step.flag)
+		}
+		if err := run(ctx, pool, args, &out, time.Now); err != nil || out.String() != step.want {
+			t.Fatalf("%q: out=%q err=%v", args, out.String(), err)
+		}
+	}
+}
