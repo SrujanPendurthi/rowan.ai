@@ -18,5 +18,5 @@ ALTER TABLE registry_entities
 
 CREATE INDEX registry_entities_eval_state_page_idx ON registry_entities (eval_state, legal_name, public_id);
 CREATE INDEX registry_entities_page_idx ON registry_entities (legal_name, public_id);
-CREATE INDEX registry_entities_discovery_name_idx ON registry_entities (state, lower(btrim(legal_name)));
+CREATE INDEX registry_entities_discovery_name_idx ON registry_entities (lower(btrim(legal_name)), state);
 CREATE INDEX registry_signals_observed_at_idx ON registry_signals (observed_at) INCLUDE (source_system, external_ref);
