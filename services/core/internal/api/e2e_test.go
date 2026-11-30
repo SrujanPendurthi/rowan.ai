@@ -267,26 +267,26 @@ func TestE2ELedgerIntegrity(t *testing.T) {
 	close(start)
 	wg.Wait()
 
-	inProgress := 0
+	conflicts := 0
 	for i, rec := range recs {
 		switch rec.Code {
 		case 200:
 		case 409:
 			errBody, _ := decode(t, rec)["error"].(map[string]any)
-			if errBody["code"] != "request_in_progress" {
-				t.Fatalf("key %d: 409 body %s, want request_in_progress", i/retries, rec.Body.String())
+			if errBody["code"] != "request_in_progress" && errBody["code"] != "enrichment_busy" {
+				t.Fatalf("key %d: 409 body %s, want request_in_progress or enrichment_busy", i/retries, rec.Body.String())
 			}
-			inProgress++
+			conflicts++
 		default:
-			t.Fatalf("key %d: status %d body %s, want 200 or 409 request_in_progress", i/retries, rec.Code, rec.Body.String())
+			t.Fatalf("key %d: status %d body %s, want 200 or 409", i/retries, rec.Code, rec.Body.String())
 		}
 	}
-	if inProgress == 0 {
-		t.Fatal("no 409 request_in_progress observed: retries never overlapped an in-flight run")
+	if conflicts == 0 {
+		t.Fatal("no 409 observed: requests never overlapped an in-flight run")
 	}
 	e.provider.OnLookup = nil
 
-	// A settled retry replays the stored result for every key.
+	// Retry all keys after the race. Finished runs replay and busy runs start.
 	for k := range keys {
 		rec := e.do("POST", "/v1/enrichment/run", token, fmt.Sprintf("ledger-key-%d", k), bodies[k])
 		wantStatus(t, rec, 200)

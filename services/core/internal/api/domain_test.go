@@ -512,6 +512,46 @@ func TestIdempotencyConcurrentSameKeyChargesOnce(t *testing.T) {
 	}
 }
 
+func TestEnrichmentBusyIsRetryable(t *testing.T) {
+	e := newEnv(t)
+	ws, _, token := e.tenant(ledger.Solo)
+	cs := candidates(1)
+	e.provide(cs)
+	if _, err := e.pool.Exec(t.Context(), `WITH holder AS (
+		INSERT INTO enrichment_runs(workspace_id,idempotency_key,status) VALUES ($1,'holder','running')
+		RETURNING id, workspace_id
+	)
+	INSERT INTO enrichment_leases(workspace_id,run_id,expires_at)
+	SELECT workspace_id,id,now()+interval '15 minutes' FROM holder`, ws); err != nil {
+		t.Fatal(err)
+	}
+	busy := e.run(token, "retry", cs, "")
+	wantError(t, busy, 409, "enrichment_busy")
+	if got := busy.Header().Get("Retry-After"); got != "5" {
+		t.Fatalf("Retry-After = %q, want 5", got)
+	}
+	if n := scalar[int](t, e.pool, `SELECT count(*) FROM idempotency_records WHERE workspace_id=$1 AND key='retry'`, ws); n != 0 {
+		t.Fatalf("busy response left %d idempotency records", n)
+	}
+	if e.provider.Calls.Load() != 0 {
+		t.Fatal("busy request called provider")
+	}
+	if _, err := e.pool.Exec(t.Context(), `UPDATE enrichment_leases SET expires_at=now()-interval '1 second'
+		WHERE workspace_id=$1`, ws); err != nil {
+		t.Fatal(err)
+	}
+	first := e.run(token, "retry", cs, "")
+	wantStatus(t, first, 200)
+	if body := decode(t, first); body["credits_committed"] != 1.0 || e.provider.Calls.Load() != 1 {
+		t.Fatalf("retry = %v, calls=%d", body, e.provider.Calls.Load())
+	}
+	replay := e.run(token, "retry", cs, "")
+	wantStatus(t, replay, 200)
+	if replay.Header().Get("Idempotent-Replay") != "true" || replay.Body.String() != first.Body.String() {
+		t.Fatalf("successful retry was not stored for replay: %v, %s", replay.Header(), replay.Body.String())
+	}
+}
+
 func TestIdempotencyFencedAfterTakeover(t *testing.T) {
 	e := newEnv(t)
 	ws, keyID, _ := e.tenant(ledger.Solo)

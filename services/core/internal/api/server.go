@@ -223,6 +223,11 @@ func mapError(err error) response {
 		return errorResponse(409, "already_resolved", "review candidate was already resolved differently", nil)
 	case errors.Is(err, resolver.ErrDoNotMerge):
 		return errorResponse(409, "do_not_merge", "records are marked do-not-merge", nil)
+	case errors.Is(err, enrich.ErrWorkspaceBusy):
+		resp := errorResponse(409, "enrichment_busy", "another enrichment run is active in this workspace", nil)
+		resp.headers["Retry-After"] = "5"
+		resp.transient = true
+		return resp
 	case errors.Is(err, enrich.ErrRunInProgress):
 		resp := errorResponse(409, "request_in_progress", "a request with this Idempotency-Key is still running", nil)
 		resp.transient = true

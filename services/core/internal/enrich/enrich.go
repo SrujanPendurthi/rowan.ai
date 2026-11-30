@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sort"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/time/rate"
 
+	"rowan.ai/rowan/services/core/internal/db"
 	"rowan.ai/rowan/services/core/internal/ledger"
 	"rowan.ai/rowan/services/core/internal/resolver"
 )
@@ -23,6 +25,8 @@ var (
 	ErrInvalidRequest = errors.New("invalid enrichment request")
 	// ErrRunInProgress means another call with the same idempotency key has not finished.
 	ErrRunInProgress = errors.New("enrichment run in progress")
+	// ErrWorkspaceBusy means another enrichment run holds the workspace lease.
+	ErrWorkspaceBusy = errors.New("workspace enrichment is busy")
 	// ErrTooManyCandidates is an ErrInvalidRequest: one request may not exceed MaxCandidates distinct refs.
 	ErrTooManyCandidates = fmt.Errorf("too many candidates (max %d): %w", MaxCandidates, ErrInvalidRequest)
 )
@@ -30,10 +34,12 @@ var (
 // MaxCandidates caps distinct candidate refs per Quote or Run so one request stays inside runTimeout.
 const MaxCandidates = 500
 
-// runTimeout bounds one Run.
-// ponytail: must stay under the 15m ledger.ReleaseStale window, or the sweeper can refund a live reservation.
-// Settle then reports ErrIdempotencyConflict and Run delivers the hits free instead of charging.
-const runTimeout = 10 * time.Minute
+const (
+	// The lookup deadline starts before the claim. The settlement deadline allows
+	// time to persist an in-flight answer and settle after the lookup deadline.
+	runTimeout    = 10 * time.Minute
+	settleTimeout = 30 * time.Second
+)
 
 type Candidate struct {
 	Ref, LegalName, State string
@@ -155,24 +161,46 @@ func (s *Service) Quote(ctx context.Context, workspaceID string, cs []Candidate)
 	return q, nil
 }
 
-// abandonedAfter is how long a 'running' row may sit before a retry treats its run as dead.
-// ponytail: equals the ledger.ReleaseStale window; the 10m runTimeout guarantees a live run is never this old.
+// abandonedAfter bounds a crashed run's lease and matches the ledger.ReleaseStale window.
+// Keep runTimeout + settleTimeout below it so a new owner cannot overlap live writes.
 const abandonedAfter = 15 * time.Minute
 
-// claimRun inserts the run row. A non-nil stored result is an idempotent replay.
+// claimNewRun creates the run and acquires its lease in one short transaction.
+// PostgreSQL's transaction clock stamps both the run's created_at and the lease's expiry.
+// A run ID on commit error lets the caller clean up a claim with an unknown commit outcome.
+func (s *Service) claimNewRun(ctx context.Context, workspaceID, idemKey, buyBoxID string, count int, hash []byte) (string, error) {
+	var runID string
+	err := db.InTx(ctx, s.Pool, func(tx pgx.Tx) error {
+		var id string
+		if err := tx.QueryRow(ctx, `INSERT INTO enrichment_runs(workspace_id,idempotency_key,buy_box_id,candidate_count,status,request_hash)
+			VALUES ($1,$2,NULLIF($3,'')::uuid,$4,'running',$5)
+			ON CONFLICT (workspace_id, idempotency_key) DO NOTHING RETURNING id::text`,
+			workspaceID, idemKey, buyBoxID, count, hash).Scan(&id); err != nil {
+			return err
+		}
+		err := tx.QueryRow(ctx, `INSERT INTO enrichment_leases(workspace_id,run_id,expires_at)
+			VALUES ($1,$2,now()+make_interval(secs => $3))
+			ON CONFLICT (workspace_id) DO UPDATE SET run_id=EXCLUDED.run_id, expires_at=EXCLUDED.expires_at
+			WHERE enrichment_leases.expires_at < now()
+			RETURNING run_id::text`, workspaceID, id, abandonedAfter.Seconds()).Scan(&runID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrWorkspaceBusy
+		}
+		return err
+	})
+	return runID, err
+}
+
+// claimRun claims a new run and its lease. An existing key is handled without acquiring a lease.
 func (s *Service) claimRun(ctx context.Context, workspaceID, idemKey, buyBoxID string, cs []Candidate) (string, *RunResult, error) {
 	hash := requestHash(buyBoxID, cs)
 	for range 3 {
-		var id string
-		err := s.Pool.QueryRow(ctx, `INSERT INTO enrichment_runs(workspace_id,idempotency_key,buy_box_id,candidate_count,status,request_hash)
-			VALUES ($1,$2,NULLIF($3,'')::uuid,$4,'running',$5)
-			ON CONFLICT (workspace_id, idempotency_key) DO NOTHING RETURNING id::text`,
-			workspaceID, idemKey, buyBoxID, len(cs), hash).Scan(&id)
+		id, err := s.claimNewRun(ctx, workspaceID, idemKey, buyBoxID, len(cs), hash)
 		if err == nil {
 			return id, nil, nil
 		}
 		if !errors.Is(err, pgx.ErrNoRows) {
-			return "", nil, classify("claim run", err)
+			return id, nil, classify("claim run", err)
 		}
 		var existing int
 		var raw, storedHash []byte
@@ -183,7 +211,7 @@ func (s *Service) claimRun(ctx context.Context, workspaceID, idemKey, buyBoxID s
 			FROM enrichment_runs WHERE workspace_id=$1 AND idempotency_key=$2`,
 			workspaceID, idemKey, abandonedAfter.Seconds()).Scan(&runID, &existing, &storedHash, &raw, &reservationID, &abandoned)
 		if errors.Is(err, pgx.ErrNoRows) {
-			continue // the winner failed to reserve and deleted its row; claim again
+			continue // the run row disappeared between claim and read
 		}
 		if err != nil {
 			return "", nil, fmt.Errorf("enrich: load run: %w", err)
@@ -195,6 +223,7 @@ func (s *Service) claimRun(ctx context.Context, workspaceID, idemKey, buyBoxID s
 			if !abandoned {
 				return "", nil, ErrRunInProgress
 			}
+			defer s.releaseLease(ctx, workspaceID, runID)
 			res, err := s.recoverAbandoned(ctx, runID, reservationID)
 			if err != nil {
 				return "", nil, err
@@ -210,9 +239,19 @@ func (s *Service) claimRun(ctx context.Context, workspaceID, idemKey, buyBoxID s
 	return "", nil, ErrRunInProgress
 }
 
+// releaseLease attempts cleanup even when the run's context has expired.
+func (s *Service) releaseLease(ctx context.Context, workspaceID, runID string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if _, err := s.Pool.Exec(ctx, `DELETE FROM enrichment_leases WHERE workspace_id=$1 AND run_id=$2`, workspaceID, runID); err != nil {
+		slog.Error("release enrichment lease", "workspace_id", workspaceID, "run_id", runID, "err", err)
+	}
+}
+
 // recoverAbandoned refunds a dead run's reservation and finalizes its row as failed.
 func (s *Service) recoverAbandoned(ctx context.Context, runID, reservationID string) (RunResult, error) {
-	ctx = context.WithoutCancel(ctx)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleTimeout)
+	defer cancel()
 	res := RunResult{RunID: runID, ReservationID: reservationID, Companies: []string{}, Status: "failed"}
 	if reservationID != "" {
 		_, err := ledger.Settle(ctx, s.Pool, reservationID, 0, s.now())
@@ -239,7 +278,7 @@ func (s *Service) recoverAbandoned(ctx context.Context, runID, reservationID str
 
 // dropRun deletes a run row that never reserved credits.
 func (s *Service) dropRun(ctx context.Context, runID string) error {
-	if _, err := s.Pool.Exec(context.WithoutCancel(ctx), `DELETE FROM enrichment_runs WHERE id=$1 AND reservation_id IS NULL`, runID); err != nil {
+	if _, err := s.Pool.Exec(ctx, `DELETE FROM enrichment_runs WHERE id=$1 AND reservation_id IS NULL`, runID); err != nil {
 		return fmt.Errorf("enrich: drop run: %w", err)
 	}
 	return nil
@@ -268,18 +307,26 @@ func (s *Service) Run(ctx context.Context, workspaceID, apiKeyID, idemKey, buyBo
 			return RunResult{}, fmt.Errorf("enrich: buy box not in workspace: %w", ErrInvalidRequest)
 		}
 	}
-	// A client disconnect must not abort a run that already holds a reservation; only runTimeout bounds it.
-	// ponytail: a disconnected client learns the outcome by replaying the same Idempotency-Key.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), runTimeout)
+	// A disconnected client can replay the same key. Keep finalization independent
+	// of both client cancellation and the lookup deadline, within the lease lifetime.
+	finalizeCtx, cancelFinalize := context.WithTimeout(context.WithoutCancel(ctx), runTimeout+settleTimeout)
+	defer cancelFinalize()
+	ctx, cancel := context.WithTimeout(finalizeCtx, runTimeout)
 	defer cancel()
 	runID, stored, err := s.claimRun(ctx, workspaceID, idemKey, buyBoxID, cs)
+	if runID != "" {
+		defer s.releaseLease(ctx, workspaceID, runID)
+	}
 	if err != nil {
+		if runID != "" {
+			err = errors.Join(err, s.dropRun(finalizeCtx, runID))
+		}
 		return RunResult{}, err
 	}
 	if stored != nil {
 		return *stored, nil
 	}
-	return s.execute(ctx, workspaceID, apiKeyID, idemKey, runID, cs)
+	return s.execute(ctx, finalizeCtx, workspaceID, apiKeyID, idemKey, runID, cs)
 }
 
 // group is one distinct lookup: the first candidate plus how many refs share its identity.
@@ -305,7 +352,7 @@ func groupByIdentity(workspaceID string, cs []Candidate) []group {
 	return out
 }
 
-func (s *Service) execute(ctx context.Context, workspaceID, apiKeyID, idemKey, runID string, cs []Candidate) (RunResult, error) {
+func (s *Service) execute(ctx, finalizeCtx context.Context, workspaceID, apiKeyID, idemKey, runID string, cs []Candidate) (RunResult, error) {
 	now := s.now()
 	groups := groupByIdentity(workspaceID, cs)
 	keys := make([]string, len(groups))
@@ -314,7 +361,7 @@ func (s *Service) execute(ctx context.Context, workspaceID, apiKeyID, idemKey, r
 	}
 	cached, err := s.freshCache(ctx, keys, now)
 	if err != nil {
-		return RunResult{}, errors.Join(err, s.dropRun(ctx, runID))
+		return RunResult{}, errors.Join(err, s.dropRun(finalizeCtx, runID))
 	}
 	var billable, hitCached []group
 	res := RunResult{RunID: runID, Companies: []string{}}
@@ -336,13 +383,13 @@ func (s *Service) execute(ctx context.Context, workspaceID, apiKeyID, idemKey, r
 			err = fmt.Errorf("enrich: reservation for key already settled: %w", ledger.ErrIdempotencyConflict)
 		}
 		if err != nil {
-			return RunResult{}, errors.Join(err, s.dropRun(ctx, runID))
+			return RunResult{}, errors.Join(err, s.dropRun(finalizeCtx, runID))
 		}
 		res.ReservationID = r.ID
 		// Persist the link at once so a crash leaves a recoverable row.
 		if _, err := s.Pool.Exec(ctx, `UPDATE enrichment_runs SET reservation_id=$2 WHERE id=$1`, runID, r.ID); err != nil {
-			_, refundErr := ledger.Settle(context.WithoutCancel(ctx), s.Pool, r.ID, 0, now)
-			return RunResult{}, errors.Join(fmt.Errorf("enrich: link reservation: %w", err), refundErr, s.dropRun(ctx, runID))
+			_, refundErr := ledger.Settle(finalizeCtx, s.Pool, r.ID, 0, now)
+			return RunResult{}, errors.Join(fmt.Errorf("enrich: link reservation: %w", err), refundErr, s.dropRun(finalizeCtx, runID))
 		}
 	}
 	companies := map[string]struct{}{}
@@ -390,7 +437,7 @@ func (s *Service) execute(ctx context.Context, workspaceID, apiKeyID, idemKey, r
 			continue
 		}
 		// A delivered answer is persisted even if ctx was canceled during the lookup.
-		ids, err := s.storeLookup(context.WithoutCancel(ctx), workspaceID, g.key, recs, s.now())
+		ids, err := s.storeLookup(finalizeCtx, workspaceID, g.key, recs, s.now())
 		switch {
 		case err != nil:
 			res.Failed += g.n
@@ -404,12 +451,11 @@ func (s *Service) execute(ctx context.Context, workspaceID, apiKeyID, idemKey, r
 		}
 	}
 	res.Unprocessed = len(cs) - (res.Hits + res.ZeroHits + res.Failed + res.Cached)
-	return s.finish(ctx, res, companies, len(billable), lookupHits, lookupFailed, cachedHits, runErr)
+	return s.finish(finalizeCtx, res, companies, len(billable), lookupHits, lookupFailed, cachedHits, runErr)
 }
 
-// finish settles credits and finalizes the run row; it runs to completion even when ctx is done.
+// finish settles credits and finalizes the run row on the separate finalization deadline.
 func (s *Service) finish(ctx context.Context, res RunResult, companies map[string]struct{}, billable, lookupHits, billableFailed, cachedHits int, runErr error) (RunResult, error) {
-	ctx = context.WithoutCancel(ctx)
 	if res.ReservationID != "" {
 		settled, err := ledger.Settle(ctx, s.Pool, res.ReservationID, int64(lookupHits), s.now())
 		switch {
