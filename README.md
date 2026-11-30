@@ -75,7 +75,34 @@ curl -X POST localhost:8080/v1/enrichment/run -H "Authorization: Bearer $KEY" -H
 curl localhost:8080/v1/credits -H "Authorization: Bearer $KEY"
 ```
 
-One credit per billable lookup; zero-hit and failed lookups are refunded. Other routes: `/v1/buy-boxes`, `/v1/discovery/search`, `/v1/companies/{id}`, `/v1/companies/{id}/split`, `/v1/review-queue`, `/v1/exports`.
+One credit per billable lookup; zero-hit and failed lookups are refunded. Other routes: `/v1/buy-boxes`, `/v1/discovery/candidates`, `/v1/discovery/search`, `/v1/companies/{id}`, `/v1/companies/{id}/split`, `/v1/review-queue`, `/v1/exports`.
+
+### Registry discovery
+
+`POST /v1/discovery/candidates` searches the loaded registries against a Buy-Box. It costs 0 credits. Results show name, city, state, license code, source, quality status, criterion statuses and a post-sale proxy flag. Principals, agents, addresses, filing numbers and citations come after enrichment.
+
+| Request field | Default | Notes |
+|---|---|---|
+| `buy_box_id` | required | Must belong to the key's workspace |
+| `sources` | `["fl_dbpr","sam"]` | Also `fl_sunbiz`, which lists every Florida entity |
+| `license_types` | `[]` | DBPR occupation codes, at most 50 |
+| `city` | `""` | Case-insensitive exact match |
+| `proxy_only` | `false` | Only companies with an in-window proxy signal or a same-state name match |
+| `limit` | `50` | 1-100 |
+| `cursor` | `""` | `next_cursor` from the previous page of the same search |
+
+`filtered_by` lists criteria that excluded verified mismatches. `unverified` lists criteria the registries could not answer; they never exclude a company. `proxy_flag` is `own_record`, `name_match` or `none`; `name_match` is a same-name, same-state record. Neither is a confirmed sale. A search over 5 seconds returns `503 search_timeout`.
+
+```sh
+curl -X POST localhost:8080/v1/discovery/candidates -H "Authorization: Bearer $KEY" \
+  -d '{"buy_box_id":"'$BOX'","city":"Tampa"}'
+
+# Run with the registry_id of a result. The id decides which company is looked up.
+BODY='{"buy_box_id":"'$BOX'","candidates":[{"ref":"a","legal_name":"Acme HVAC LLC","state":"FL","ids":{"registry_id":"'$REG_ID'"}}]}'
+curl -X POST localhost:8080/v1/enrichment/run -H "Authorization: Bearer $KEY" -H 'Idempotency-Key: discover-001' -d "$BODY"
+```
+
+Only one enrichment run per workspace executes at a time. A second run gets `409 enrichment_busy` and charges nothing; retry it with the same key and body.
 
 ### Idempotency and limits
 
