@@ -338,3 +338,76 @@ func TestStripeShuffledDuplicateEventsPreserveCreditsAndTier(t *testing.T) {
 		})
 	}
 }
+
+func TestStripeMaintenanceWithBillingOffAfterBaseTierIsLowered(t *testing.T) {
+	f := newBillingFixture(t)
+	ctx := t.Context()
+	at := billingNow.Add(-time.Hour)
+	off := NewIntake(f.pool, nil, nil)
+	setBase := func(tier string) {
+		t.Helper()
+		if _, err := f.pool.Exec(ctx, `UPDATE workspaces SET base_tier=$2 WHERE id=$1`, f.workspace, tier); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setBase("fund")
+	f.deliver("evt_paid", "invoice.paid", at, paidInvoice("in_paid", f.workspace, "price_team", at), nil)
+	f.tier("fund")
+	// Leave a due linked event behind to verify that off mode skips replay.
+	pending := billingPayload(t, "evt_pending", "invoice.paid", at, paidInvoice("in_pending", "", "price_fund", at), nil)
+	event, err := decodeEvent(pending)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := off.store(ctx, event, at); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.pool.Exec(ctx, `UPDATE billing_events SET error='missing_workspace_link',
+		link_retry_at=clock_timestamp() WHERE event_id='evt_pending'`); err != nil {
+		t.Fatal(err)
+	}
+	setBase("solo")
+	off.maintain(ctx, billingNow)
+	f.tier("deal_team")
+	f.outcome("evt_pending", issueMissingLink, false)
+
+	end := at.AddDate(0, 1, 0).Add(72 * time.Hour)
+	setBase("fund")
+	off.maintain(ctx, end)
+	f.tier("fund")
+	setBase("solo")
+	off.maintain(ctx, end)
+	f.tier("solo")
+	f.invariants()
+}
+
+func TestStripePaidPeriodBounds(t *testing.T) {
+	const day = 24 * time.Hour
+	for _, tc := range []struct {
+		name                           string
+		duration, afterEvent, afterNow time.Duration
+		want                           eventIssue
+	}{
+		{"at both limits", 35 * day, 3 * day, 3 * day, ""},
+		{"duration over", 35*day + time.Second, 0, 0, issuePaidInvoice},
+		{"annual", 365 * day, 0, 0, issuePaidInvoice},
+		{"advance over event limit", 30 * day, 3*day + time.Second, 0, issuePaidInvoice},
+		{"advance over now limit", 30 * day, 0, 3*day + time.Second, issuePaidInvoice},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newBillingFixture(t)
+			start := billingNow.Add(tc.afterNow)
+			invoice := paidInvoice("in_bound", f.workspace, "price_team", start)
+			invoiceLine(invoice)["period"] = map[string]int64{"start": start.Unix(), "end": start.Add(tc.duration).Unix()}
+			f.deliver("evt_bound", "invoice.paid", start.Add(-tc.afterEvent), invoice, nil)
+			f.outcome("evt_bound", tc.want, true)
+			want := 0
+			if tc.want == "" {
+				want = 1
+			}
+			billingValue(f, want, `SELECT count(*) FROM billing_grants`)
+			billingValue(f, want, `SELECT count(*) FROM billing_paid_periods`)
+			f.tier("solo")
+		})
+	}
+}

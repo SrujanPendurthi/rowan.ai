@@ -120,9 +120,7 @@ func run(ctx context.Context) error {
 	defer cancel()
 	go sweep(workerCtx, pool)
 	go proxyLoop(workerCtx, pool)
-	if billingProcessor != nil {
-		go billing.NewIntake(pool, secrets, billingProcessor).RunMaintenance(workerCtx)
-	}
+	go billing.NewIntake(pool, secrets, billingProcessor).RunMaintenance(workerCtx)
 	log.Printf("core listening on %s", listener.Addr())
 	err = serve(ctx, srv, listener)
 	// A timed-out handler may still hold a connection. Let main exit without

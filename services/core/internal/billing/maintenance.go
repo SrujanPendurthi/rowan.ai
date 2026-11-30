@@ -18,16 +18,22 @@ func (i *Intake) RunMaintenance(ctx context.Context) {
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	for ctx.Err() == nil {
-		if err := i.retryLinked(ctx); err != nil && ctx.Err() == nil {
-			slog.Error("billing linkage retry failed", "err", err)
-		}
-		if err := i.sweepEntitlements(ctx, time.Now()); err != nil && ctx.Err() == nil {
-			slog.Error("billing entitlement sweep failed")
-		}
+		i.maintain(ctx, time.Now())
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+		}
+	}
+}
+
+func (i *Intake) maintain(ctx context.Context, now time.Time) {
+	if err := i.sweepEntitlements(ctx, now); err != nil && ctx.Err() == nil {
+		slog.Error("billing entitlement sweep failed")
+	}
+	if len(i.secrets) > 0 && i.processor != nil {
+		if err := i.retryLinked(ctx); err != nil && ctx.Err() == nil {
+			slog.Error("billing linkage retry failed", "err", err)
 		}
 	}
 }

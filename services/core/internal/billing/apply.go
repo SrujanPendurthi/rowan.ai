@@ -155,6 +155,14 @@ func (p *stripeProcessor) invoice(ctx context.Context, tx pgx.Tx, env stripeEven
 	if err != nil {
 		return err
 	}
+	start, end := time.Unix(line.Period.Start, 0).UTC(), time.Unix(line.Period.End, 0).UTC()
+	now := p.now()
+	// Annual plans are unsupported. Allow at most a 35-day service period and
+	// three days of advance billing on both the event and processing clocks.
+	const advance = 72 * time.Hour
+	if end.Sub(start) > 35*24*time.Hour || start.After(time.Unix(env.Created, 0).Add(advance)) || start.After(now.Add(advance)) {
+		return issuePaidInvoice
+	}
 	purchased, ok := p.config.prices[line.Pricing.Details.Price]
 	if !ok || purchased.tier == "" {
 		return issueUnknownPrice
@@ -174,7 +182,6 @@ func (p *stripeProcessor) invoice(ctx context.Context, tx pgx.Tx, env stripeEven
 		return err
 	}
 
-	start, end := time.Unix(line.Period.Start, 0).UTC(), time.Unix(line.Period.End, 0).UTC()
 	// Compare service windows without grace so adjacent cycles can both grant.
 	period, err := tx.Exec(ctx, `INSERT INTO billing_paid_periods (invoice_id,workspace_id,subscription_id,period_start,period_end,tier)
 		SELECT $1::text,$2::uuid,$3::text,$4::timestamptz,$5::timestamptz,$6::text
@@ -192,7 +199,7 @@ func (p *stripeProcessor) invoice(ctx context.Context, tx pgx.Tx, env stripeEven
 		if err != nil {
 			return err
 		}
-		if err := refreshEntitlement(ctx, tx, []string{workspace}, p.now()); err != nil {
+		if err := refreshEntitlement(ctx, tx, []string{workspace}, now); err != nil {
 			return err
 		}
 	}

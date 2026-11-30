@@ -489,3 +489,89 @@ func TestParseProcessorConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestStripeConcurrentConflictingCustomerLinks(t *testing.T) {
+	f := newBillingFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	var other string
+	if err := f.pool.QueryRow(ctx, `INSERT INTO workspaces (name,tier,base_tier)
+		VALUES ('other','solo','solo') RETURNING id::text`).Scan(&other); err != nil {
+		t.Fatal(err)
+	}
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	for index, workspace := range []string{f.workspace, other} {
+		suffix := fmt.Sprint(index)
+		invoice := invoiceForSubscription("in_conflict"+suffix, workspace, "sub_conflict"+suffix, "price_team", billingNow)
+		body := billingPayload(t, "evt_conflict"+suffix, "invoice.paid", billingNow, invoice, nil)
+		go func() {
+			<-start
+			results <- f.receive(ctx, body)
+		}()
+	}
+	close(start)
+	for range 2 {
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+	}
+	billingValue(f, 1, `SELECT count(*) FROM billing_accounts`)
+	billingValue(f, 1, `SELECT count(*) FROM billing_grants g JOIN billing_accounts a USING (workspace_id)`)
+	billingValue(f, 1, `SELECT count(*) FROM billing_events WHERE error='workspace_link_mismatch' AND processed_at IS NOT NULL`)
+	billingValue(f, 1, `SELECT count(*) FROM credit_buckets`)
+	f.invariants()
+	if err := ledger.CheckInvariants(ctx, f.pool, other); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStripeLinkedRetryContinuesAfterFailedEvent(t *testing.T) {
+	f := newBillingFixture(t)
+	ctx := t.Context()
+	f.deliver("evt_fail", "invoice.paid", billingNow, paidInvoice("in_fail", "", "price_team", billingNow), issueMissingLink)
+	f.deliver("evt_good", "invoice.paid", billingNow, paidInvoice("in_good", "", "price_solo", billingNow), issueMissingLink)
+	f.deliver("evt_link", "checkout.session.completed", billingNow, checkout(f.workspace, "subscription", "paid"), nil)
+	if _, err := f.pool.Exec(ctx, `UPDATE billing_events SET link_retry_at=clock_timestamp()-interval '1 hour'
+		WHERE event_id='evt_fail';
+		CREATE FUNCTION reject_team_grant() RETURNS trigger LANGUAGE plpgsql AS
+		$$ BEGIN IF NEW.credits=2500 THEN RAISE EXCEPTION 'test retry failure'; END IF; RETURN NEW; END; $$;
+		CREATE TRIGGER reject_team BEFORE INSERT ON billing_grants
+		FOR EACH ROW EXECUTE FUNCTION reject_team_grant()`); err != nil {
+		t.Fatal(err)
+	}
+	f.intake.maintain(ctx, billingNow)
+	f.outcome("evt_fail", issueMissingLink, false)
+	f.outcome("evt_good", "", true)
+	billingValue(f, true, `SELECT link_retry_at > clock_timestamp() FROM billing_events WHERE event_id='evt_fail'`)
+	billingValue(f, 1, `SELECT count(*) FROM billing_grants WHERE source_id='in_good'`)
+	f.invariants()
+}
+
+func TestStripeInvoiceQuantityDecimal(t *testing.T) {
+	for _, tc := range []struct {
+		decimal any
+		want    error
+	}{
+		{nil, nil}, {"1", nil}, {"1.000000000000", nil},
+		{"", issueQuantity}, {"1.", issueQuantity}, {"01", issueQuantity},
+		{"1.000000000001", issueQuantity}, {"0.999999999999", issueQuantity},
+		{"1e0", issueQuantity}, {"+1", issueQuantity}, {" 1", issueQuantity},
+	} {
+		t.Run(fmt.Sprint(tc.decimal), func(t *testing.T) {
+			invoice := paidInvoice("in_decimal", "", "price_team", billingNow)
+			invoiceLine(invoice)["quantity_decimal"] = tc.decimal
+			raw, err := json.Marshal(invoice)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var decoded stripeInvoice
+			if err := json.Unmarshal(raw, &decoded); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := paidRecurringLine(decoded); err != tc.want {
+				t.Fatalf("quantity_decimal %q returned %v, want %v", tc.decimal, err, tc.want)
+			}
+		})
+	}
+}

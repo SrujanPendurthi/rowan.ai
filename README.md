@@ -115,6 +115,10 @@ Only one enrichment run per workspace executes at a time. A second run gets `409
 - A run that stops early (timeout or provider rate-limit error) returns HTTP `200` once persisted, with `"status": "partial"` and an `"unprocessed"` count; credits for unprocessed candidates are refunded. The same key and body replay the stored response.
 - JSON responses apply the same tier `export_policy` gating as CSV exports: gated `field_value`, criterion `observed`, and `display_name` are `"[REDACTED]"`.
 
+## Billing
+
+Keep retired price IDs in `ROWAN_STRIPE_PRICES` until no unprocessed event references them.
+
 ## BFF
 
 The browser BFF requires Node >=24 and PostgreSQL. Run the core first: the core owns database migrations, and the BFF shares its database.
