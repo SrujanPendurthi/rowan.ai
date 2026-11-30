@@ -12,7 +12,7 @@ export function BuyBoxDetailPage() {
   useEffect(()=>{let active=true;setDiscoveryError(undefined);setLeads(undefined);if(!fit.length)return;void api('/v1/discovery/search',DiscoveryResultSchema,{method:'POST',body:{buy_box_id:id,fit}})
     .then(r=>{if(active)setLeads(r);}).catch(e=>{if(active)setDiscoveryError(e);});return()=>{active=false;};},[id,fit]);
   return <><ErrorPanel error={boxError}/><h1>{box?.name??'Buy-Box'}</h1><p>{box&&criteriaSummary(box.criteria)}</p><p>{box?.thesis_notes}</p>
-    <Link to={'/buy-boxes/'+id+'/enrich'}>Add candidates</Link>{' '}<Link to={'/exports?buy_box='+id}>Export</Link>
+    <Link to={'/buy-boxes/'+id+'/discover'}>Find companies</Link>{' '}<Link to={'/buy-boxes/'+id+'/enrich'}>Add candidates</Link>{' '}<Link to={'/exports?buy_box='+id}>Export</Link>
     <fieldset><legend>Fit</legend>{['match','partial_unverified','fail'].map(f=><label key={f}><input type="checkbox" checked={fit.includes(f)}
       onChange={()=>setFit(fit.includes(f)?fit.filter(v=>v!==f):[...fit,f])}/>{f}</label>)}</fieldset>
     {!fit.length&&<p>Select at least one fit.</p>}<ErrorPanel error={discoveryError}/><table><thead><tr><th>Company</th><th>Fit</th><th>Score</th><th>Criteria</th></tr></thead>

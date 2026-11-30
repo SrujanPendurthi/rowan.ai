@@ -4,6 +4,7 @@ import { z } from 'zod';
 // Ordinary objects accept additive fields without weakening known field validation.
 const dataQualityStatus = z.enum(['verified_filing', 'commercial_estimate', 'scraped_web', 'missing']);
 const criterionStatus = z.enum(['MET', 'NOT_MET', 'UNVERIFIED_LOW_CONFIDENCE']);
+const fit = z.enum(['match', 'partial_unverified', 'fail']);
 const timestamp = z.iso.datetime({ offset: true });
 const count = z.number().int().nonnegative();
 const citation = z.object({
@@ -31,7 +32,7 @@ const evaluation = z.object({
   id: z.uuid(),
   display_name: z.string(),
   pending_review: z.boolean(),
-  fit: z.enum(['match', 'partial_unverified', 'fail']),
+  fit,
   overall_score: z.number(),
   criteria_breakdown: z.array(criterion),
   evaluated_at: timestamp,
@@ -67,6 +68,30 @@ export type Evaluations = z.infer<typeof EvaluationsSchema>;
 
 export const DiscoveryResultSchema = z.object({ buy_box_id: z.uuid(), results: z.array(evaluation) });
 export type DiscoveryResult = z.infer<typeof DiscoveryResultSchema>;
+
+const registryCandidate = z.object({
+  registry_id: z.uuid(),
+  name: z.string(),
+  city: z.string(),
+  state: z.string(),
+  source_system: z.string(),
+  license_type: z.string(),
+  data_quality_status: dataQualityStatus,
+  proxy_flag: z.enum(['own_record', 'name_match', 'none']),
+  proxy_label: z.enum(['post_sale_proxy', 'none']),
+  already_enriched: z.boolean(),
+  fit,
+  criteria: z.array(criterion.pick({criterion: true, status: true, data_quality_status: true})),
+});
+export const RegistrySearchPageSchema = z.object({
+  buy_box_id: z.uuid(),
+  filtered_by: z.array(z.string()),
+  unverified: z.array(z.string()),
+  candidates: z.array(registryCandidate),
+  next_cursor: z.string().nullable(),
+});
+export type RegistrySearchPage = z.infer<typeof RegistrySearchPageSchema>;
+export type RegistryCandidate = z.infer<typeof registryCandidate>;
 
 export const QuoteSchema = z.object({
   candidate_count: count,

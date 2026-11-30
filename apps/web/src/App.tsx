@@ -3,6 +3,7 @@ import { ExportPage } from './exports/ExportPage.tsx';
 import { KeysPage } from './settings/KeysPage.tsx';
 import { CompanyPage } from './company/CompanyPage.tsx';
 import { EnrichPage } from './enrich/EnrichPage.tsx';
+import { DiscoverPage } from './discovery/DiscoverPage.tsx';
 import { BuyBoxListPage } from './buybox/BuyBoxListPage.tsx';
 import { BuyBoxFormPage } from './buybox/BuyBoxFormPage.tsx';
 import { BuyBoxDetailPage } from './buybox/BuyBoxDetailPage.tsx';
@@ -17,6 +18,7 @@ export function App() {
     <Route element={<RequireAuth><Layout/></RequireAuth>}>
       <Route index element={<Navigate to="/buy-boxes" replace/>}/>
       <Route path="/buy-boxes" element={<BuyBoxListPage/>}/><Route path="/buy-boxes/new" element={<BuyBoxFormPage/>}/><Route path="/buy-boxes/:id" element={<BuyBoxDetailPage/>}/>
+      <Route path="/buy-boxes/:id/discover" element={<DiscoverPage/>}/>
       <Route path="/buy-boxes/:id/enrich" element={<EnrichPage/>}/><Route path="/companies/:id" element={<CompanyPage/>}/><Route path="/review" element={<ReviewPage/>}/><Route path="/exports" element={<ExportPage/>}/><Route path="/settings/keys" element={<KeysPage/>}/><Route path="*" element={<h1>Not found</h1>}/>
     </Route>
   </Routes></AuthProvider>;
