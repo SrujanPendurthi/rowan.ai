@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"rowan.ai/rowan/services/core/internal/api"
+	"rowan.ai/rowan/services/core/internal/billing"
 	"rowan.ai/rowan/services/core/internal/db"
 	"rowan.ai/rowan/services/core/internal/enrich"
 	"rowan.ai/rowan/services/core/internal/ledger"
@@ -55,6 +56,15 @@ func run(ctx context.Context) error {
 	dsn := os.Getenv("DATABASE_URL")
 	if dsn == "" {
 		return errors.New("DATABASE_URL is required")
+	}
+	secrets := billingWebhookSecrets(os.Getenv("ROWAN_BILLING"), os.Getenv("ROWAN_STRIPE_WEBHOOK_SECRETS"))
+	var billingProcessor billing.Processor
+	if len(secrets) > 0 {
+		config, err := billing.ParseProcessorConfig(os.Getenv("ROWAN_STRIPE_PRICES"))
+		if err != nil {
+			return err
+		}
+		billingProcessor = billing.NewProcessor(config, time.Now)
 	}
 	pool, err := db.Open(ctx, dsn)
 	if err != nil {
@@ -94,7 +104,7 @@ func run(ctx context.Context) error {
 		Addr: ":" + port,
 		Handler: api.New(api.Deps{
 			Pool: pool, Enrich: svc, ArtifactDir: artifactDir, Now: time.Now,
-			BillingSecrets: billingWebhookSecrets(os.Getenv("ROWAN_BILLING"), os.Getenv("ROWAN_STRIPE_WEBHOOK_SECRETS")),
+			BillingSecrets: secrets, BillingProcessor: billingProcessor,
 		}),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
@@ -110,6 +120,9 @@ func run(ctx context.Context) error {
 	defer cancel()
 	go sweep(workerCtx, pool)
 	go proxyLoop(workerCtx, pool)
+	if billingProcessor != nil {
+		go billing.NewIntake(pool, secrets, billingProcessor).RunMaintenance(workerCtx)
+	}
 	log.Printf("core listening on %s", listener.Addr())
 	err = serve(ctx, srv, listener)
 	// A timed-out handler may still hold a connection. Let main exit without

@@ -37,46 +37,86 @@ type Reservation struct {
 
 // GrantPeriod grants a subscription lot once per UTC calendar period date.
 func GrantPeriod(ctx context.Context, pool *pgxpool.Pool, workspaceID string, periodStart time.Time) error {
-	periodStart = periodStart.UTC()
-	periodDate := periodStart.Format("2006-01-02")
-	err := db.InTx(ctx, pool, func(tx pgx.Tx) error {
-		var tier Tier
-		// Serialize grants without blocking reservation foreign-key checks.
-		if err := tx.QueryRow(ctx, `SELECT tier FROM workspaces WHERE id=$1 FOR NO KEY UPDATE`, workspaceID).Scan(&tier); err != nil {
-			return err
-		}
-		var exists bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM credit_buckets
-			WHERE workspace_id=$1 AND period_start=$2 AND bucket_type IN ('included','rollover'))`, workspaceID, periodDate).Scan(&exists); err != nil {
-			return err
-		}
-		if exists {
-			return nil
-		}
-		included, days, _ := TierSpec(tier)
-		if included <= 0 {
-			return fmt.Errorf("unknown tier %q: %w", tier, ErrInvalidRequest)
-		}
-		rows, err := tx.Query(ctx, `SELECT id FROM credit_buckets WHERE workspace_id=$1
-			AND bucket_type='included' AND balance_remaining>0 AND period_start<$2 ORDER BY id FOR UPDATE`, workspaceID, periodDate)
-		if err != nil {
-			return err
-		}
-		ids, err := pgx.CollectRows(rows, pgx.RowTo[int64])
-		if err != nil {
-			return err
-		}
-		for _, id := range ids {
-			if _, err := tx.Exec(ctx, `UPDATE credit_buckets SET bucket_type='rollover' WHERE id=$1`, id); err != nil {
-				return err
-			}
-		}
-		return grant(ctx, tx, workspaceID, "included", included, periodStart, periodStart.AddDate(0, 0, days), periodDate)
-	})
-	if err != nil {
+	if err := db.InTx(ctx, pool, func(tx pgx.Tx) error {
+		_, err := GrantPeriodTx(ctx, tx, workspaceID, periodStart, nil)
+		return err
+	}); err != nil {
 		return fmt.Errorf("ledger: grant period: %w", invalidRequestError(err))
 	}
 	return nil
+}
+
+// PurchasedPeriod carries the tier and service period end from a paid invoice.
+type PurchasedPeriod struct {
+	Tier Tier
+	End  time.Time
+}
+
+// GrantPeriodTx returns false when the UTC period date already has a lot. A nil
+// purchase uses the workspace tier and gives rowanctl grants a calendar month.
+// Stripe periods can start mid-month, so a manual and a Stripe grant also
+// conflict if their service windows overlap. Adjacent windows do not overlap.
+func GrantPeriodTx(ctx context.Context, tx pgx.Tx, workspaceID string, periodStart time.Time, purchase *PurchasedPeriod) (bool, error) {
+	periodStart = periodStart.UTC()
+	periodDate := periodStart.Format("2006-01-02")
+	var purchasedEnd *time.Time
+	if purchase != nil {
+		if !purchase.End.After(periodStart) {
+			return false, ErrInvalidRequest
+		}
+		purchasedEnd = &purchase.End
+	}
+	var tier Tier
+	// Serialize grants without blocking reservation foreign-key checks.
+	if err := tx.QueryRow(ctx, `SELECT tier FROM workspaces WHERE id=$1 FOR NO KEY UPDATE`, workspaceID).Scan(&tier); err != nil {
+		return false, err
+	}
+	var exists bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM credit_buckets
+		WHERE workspace_id=$1 AND bucket_type IN ('included','rollover') AND (
+			period_start=$2::date
+			OR ($4::timestamptz IS NOT NULL AND stripe_period_end IS NULL
+				AND (period_start::timestamp AT TIME ZONE 'UTC') < $4
+				AND ((period_start + interval '1 month') AT TIME ZONE 'UTC') > $3::timestamptz)
+			OR ($4 IS NULL AND stripe_period_end IS NOT NULL
+				AND granted_at < (($2::date + interval '1 month') AT TIME ZONE 'UTC')
+				AND stripe_period_end > ($2::date::timestamp AT TIME ZONE 'UTC'))
+		))`, workspaceID, periodDate, periodStart, purchasedEnd).Scan(&exists); err != nil || exists {
+		return false, err
+	}
+	kind := "included"
+	if purchase != nil {
+		tier = purchase.Tier
+		var newer bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM credit_buckets
+			WHERE workspace_id=$1 AND period_start>$2 AND bucket_type IN ('included','rollover'))`, workspaceID, periodDate).Scan(&newer); err != nil {
+			return false, err
+		}
+		if newer {
+			kind = "rollover"
+		}
+	}
+	included, days, _ := TierSpec(tier)
+	if included <= 0 {
+		return false, fmt.Errorf("unknown tier %q: %w", tier, ErrInvalidRequest)
+	}
+	// Match reservation and settlement's bucket lock order.
+	rows, err := tx.Query(ctx, `SELECT id FROM credit_buckets WHERE workspace_id=$1
+		AND bucket_type='included' AND balance_remaining>0 AND period_start<$2 ORDER BY id FOR UPDATE`, workspaceID, periodDate)
+	if err != nil {
+		return false, err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+	if err != nil {
+		return false, err
+	}
+	for _, id := range ids {
+		if _, err := tx.Exec(ctx, `UPDATE credit_buckets SET bucket_type='rollover' WHERE id=$1`, id); err != nil {
+			return false, err
+		}
+	}
+	err = grant(ctx, tx, workspaceID, kind, included, periodStart, periodStart.AddDate(0, 0, days), periodDate, purchasedEnd)
+	return err == nil, err
 }
 
 // GrantTopup adds a purchased lot that expires after 365 days.
@@ -84,16 +124,24 @@ func GrantTopup(ctx context.Context, pool *pgxpool.Pool, workspaceID string, cre
 	if credits <= 0 {
 		return fmt.Errorf("ledger: grant topup: %w", ErrInvalidRequest)
 	}
-	at = at.UTC()
 	if err := db.InTx(ctx, pool, func(tx pgx.Tx) error {
-		if err := requireWorkspace(ctx, tx, workspaceID); err != nil {
-			return err
-		}
-		return grant(ctx, tx, workspaceID, "topup", credits, at, at.AddDate(0, 0, 365), nil)
+		return GrantTopupTx(ctx, tx, workspaceID, credits, at)
 	}); err != nil {
 		return fmt.Errorf("ledger: grant topup: %w", invalidRequestError(err))
 	}
 	return nil
+}
+
+// GrantTopupTx adds a purchased lot in the caller's transaction.
+func GrantTopupTx(ctx context.Context, tx pgx.Tx, workspaceID string, credits int64, at time.Time) error {
+	if credits <= 0 {
+		return ErrInvalidRequest
+	}
+	at = at.UTC()
+	if err := requireWorkspace(ctx, tx, workspaceID); err != nil {
+		return err
+	}
+	return grant(ctx, tx, workspaceID, "topup", credits, at, at.AddDate(0, 0, 365), nil, nil)
 }
 
 // invalidRequestError classifies missing identities and malformed UUID input.
@@ -110,11 +158,11 @@ func requireWorkspace(ctx context.Context, tx pgx.Tx, workspaceID string) error 
 	return tx.QueryRow(ctx, `SELECT id::text FROM workspaces WHERE id=$1 FOR KEY SHARE`, workspaceID).Scan(&id)
 }
 
-func grant(ctx context.Context, tx pgx.Tx, workspaceID, kind string, credits int64, at, expires time.Time, period any) error {
+func grant(ctx context.Context, tx pgx.Tx, workspaceID, kind string, credits int64, at, expires time.Time, period any, purchasedEnd *time.Time) error {
 	var id int64
 	if err := tx.QueryRow(ctx, `INSERT INTO credit_buckets
-		(workspace_id, bucket_type, granted, balance_remaining, granted_at, expires_at, period_start)
-		VALUES ($1,$2,$3,$3,$4,$5,$6) RETURNING id`, workspaceID, kind, credits, at, expires, period).Scan(&id); err != nil {
+		(workspace_id, bucket_type, granted, balance_remaining, granted_at, expires_at, period_start, stripe_period_end)
+		VALUES ($1,$2,$3,$3,$4,$5,$6,$7) RETURNING id`, workspaceID, kind, credits, at, expires, period, purchasedEnd).Scan(&id); err != nil {
 		return err
 	}
 	_, err := tx.Exec(ctx, `INSERT INTO credit_ledger_entries

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -32,6 +33,7 @@ type Event struct {
 
 // Processor applies an event's effects using the supplied transaction.
 // Implementations must return nil for unknown event types and keep effects within tx.
+// The Stripe processor can return a fixed eventIssue to persist an operator flag.
 type Processor interface {
 	Process(context.Context, pgx.Tx, Event) error
 }
@@ -137,24 +139,41 @@ func (i *Intake) store(ctx context.Context, event Event, now time.Time) error {
 }
 
 func (i *Intake) process(ctx context.Context, id string) error {
+	var issue eventIssue
+	var previous string
 	err := db.InTx(ctx, i.pool, func(tx pgx.Tx) error {
 		event := Event{ID: id}
 		// Read the original payload under the lock, including after a crash or retry.
-		err := tx.QueryRow(ctx, `SELECT type, raw_payload FROM billing_events
-			WHERE event_id=$1 AND processed_at IS NULL FOR UPDATE`, id).Scan(&event.Type, &event.Payload)
+		err := tx.QueryRow(ctx, `SELECT type, raw_payload, COALESCE(error,'') FROM billing_events
+			WHERE event_id=$1 AND processed_at IS NULL FOR UPDATE`, id).Scan(&event.Type, &event.Payload, &previous)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil // The concurrent winner already committed.
 		}
 		if err != nil {
 			return err
 		}
-		if err := i.apply(ctx, tx, event); err != nil {
+		if err := i.apply(ctx, tx, event); err != nil && !errors.As(err, &issue) {
 			return err
 		}
-		_, err = tx.Exec(ctx, `UPDATE billing_events SET processed_at=clock_timestamp(), error=NULL WHERE event_id=$1`, id)
+		_, err = tx.Exec(ctx, `UPDATE billing_events SET
+			processed_at=CASE WHEN $2=$3 THEN NULL ELSE clock_timestamp() END,
+			error=NULLIF($2,''),
+			link_retry_at=CASE WHEN $2=$3 THEN COALESCE(link_retry_at,clock_timestamp()) ELSE NULL END
+			WHERE event_id=$1`, id, string(issue), string(issueMissingLink))
 		return err
 	})
 	if err == nil {
+		if issue != "" && previous != string(issue) {
+			// Event identifiers are only logged when they have Stripe's ID shape.
+			if validStripeID(id, "evt_") {
+				slog.Warn("billing event needs attention", "event_id", id, "reason", issue.Error())
+			} else {
+				slog.Warn("billing event needs attention", "reason", issue.Error())
+			}
+		}
+		if issue == issueMissingLink {
+			return issue
+		}
 		return nil
 	}
 	if !errors.Is(err, errProcessEvent) {
@@ -165,7 +184,8 @@ func (i *Intake) process(ctx context.Context, id string) error {
 	recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer cancel()
 	if _, err := i.pool.Exec(recordCtx, `UPDATE billing_events SET error=$2
-		WHERE event_id=$1 AND processed_at IS NULL`, id, "processing_failed"); err != nil {
+		WHERE event_id=$1 AND processed_at IS NULL AND error IS DISTINCT FROM $3`,
+		id, "processing_failed", string(issueMissingLink)); err != nil {
 		return errRecordEventError
 	}
 	return errProcessEvent
@@ -178,8 +198,13 @@ func (i *Intake) apply(ctx context.Context, tx pgx.Tx, event Event) (err error) 
 			err = errProcessEvent
 		}
 	}()
-	if i.processor != nil && i.processor.Process(ctx, tx, event) != nil {
-		return errProcessEvent
+	if i.processor != nil {
+		if err := i.processor.Process(ctx, tx, event); err != nil {
+			if issue, ok := err.(eventIssue); ok {
+				return issue
+			}
+			return errProcessEvent
+		}
 	}
 	return nil
 }

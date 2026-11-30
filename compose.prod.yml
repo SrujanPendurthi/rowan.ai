@@ -28,6 +28,7 @@ services:
       ROWAN_PROVIDER: registry
       ROWAN_BILLING: ${ROWAN_BILLING:-off}
       ROWAN_STRIPE_WEBHOOK_SECRETS: ${ROWAN_STRIPE_WEBHOOK_SECRETS:-}
+      ROWAN_STRIPE_PRICES: ${ROWAN_STRIPE_PRICES:-}
     depends_on:
       db:
         condition: service_healthy
