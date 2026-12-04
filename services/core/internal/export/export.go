@@ -193,7 +193,7 @@ func buildCSV(ctx context.Context, tx pgx.Tx, req Request, tier ledger.Tier) (Re
 			record = append(record, value, status, source)
 		}
 		for i := range record {
-			record[i] = safeCell(record[i])
+			record[i] = SafeCell(record[i])
 		}
 		if err := writer.Write(record); err != nil {
 			return Result{}, err
@@ -242,7 +242,8 @@ func cellValue(raw json.RawMessage) (string, error) {
 	return string(raw), nil
 }
 
-func safeCell(s string) string {
+// SafeCell prefixes values that spreadsheets could interpret as formulas.
+func SafeCell(s string) string {
 	if len(s) > 0 {
 		switch s[0] {
 		case '=', '+', '-', '@', '\t', '\r':

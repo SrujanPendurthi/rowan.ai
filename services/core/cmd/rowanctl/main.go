@@ -24,6 +24,8 @@ const usage = `usage:
   rowanctl credits grant-period --workspace ID --period YYYY-MM-01
   rowanctl credits topup --workspace ID --credits N
   rowanctl load sam|sunbiz-corp|sunbiz-events|dbpr FILE
+  rowanctl pilot merge-sample --n 200 [--seed N] --out FILE.csv
+  rowanctl pilot name-recall --in NAMES.csv [--state FL] [--misses FILE.csv]
   rowanctl fetch dbpr
   rowanctl fetch sam --month MM/YYYY   (needs SAM_API_KEY)
   rowanctl retention sessions --older-than DURATION [--dry-run | --apply]
@@ -31,12 +33,19 @@ const usage = `usage:
   rowanctl retention restricted-sam [--dry-run]
 
 Idempotency retention requires at least 168h. A pruned Buy-Box, export,
-split or review key can execute again. Run and reservation keys are never pruned.`
+split or review key can execute again. Run and reservation keys are never pruned.
+
+Sunbiz event loads report Unmapped and TopUnmapped in JSON, with up to 20
+descriptions sorted by count. Unmapped includes unusable event dates and IDs.
+Pilot output files must be new. Pilot summaries go to stderr. Name recall
+checks indexed registry names and writes misses as CSV to stdout by default.
+Merge sampling infers pairs from saved scores and rules. The summary counts
+links without a unique match.`
 
 func main() {
 	if len(os.Args) == 2 && (os.Args[1] == "--help" || os.Args[1] == "-h") ||
 		len(os.Args) == 4 && os.Args[1] == "retention" && os.Args[2] == "idempotency" &&
-			(os.Args[3] == "--help" || os.Args[3] == "-h") {
+			(os.Args[3] == "--help" || os.Args[3] == "-h") || pilotHelp(os.Args[1:]) {
 		fmt.Println(usage)
 		return
 	}
@@ -46,8 +55,8 @@ func main() {
 		log.Fatal(err)
 	}
 	defer pool.Close()
-	// Retention must never migrate, including during a dry run.
-	if len(os.Args) < 2 || os.Args[1] != "retention" {
+	// Retention and pilot commands operate on an already migrated database.
+	if len(os.Args) < 2 || (os.Args[1] != "retention" && os.Args[1] != "pilot") {
 		if err := db.Migrate(ctx, pool); err != nil {
 			log.Fatal(err)
 		}
@@ -59,6 +68,10 @@ func main() {
 }
 
 func run(ctx context.Context, pool *pgxpool.Pool, args []string, out io.Writer, now func() time.Time) error {
+	if pilotHelp(args) {
+		_, err := fmt.Fprintln(out, usage)
+		return err
+	}
 	if len(args) < 2 {
 		return errors.New(usage)
 	}
@@ -67,6 +80,8 @@ func run(ctx context.Context, pool *pgxpool.Pool, args []string, out io.Writer, 
 		return retentionCmd(ctx, pool, args[1:], out)
 	case "load":
 		return loadCmd(ctx, pool, args[1:], out, now)
+	case "pilot":
+		return pilotCmd(ctx, pool, args[1:], out, os.Stderr, now)
 	case "fetch":
 		return fetchCmd(ctx, pool, args[1:], out, now)
 	}
