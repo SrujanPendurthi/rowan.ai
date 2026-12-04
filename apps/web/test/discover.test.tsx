@@ -58,7 +58,9 @@ test('Buy-Box links to registry discovery before CSV and renders the registry ev
     })]),
   });
   renderApp(detailPath);
-  const find = await screen.findByRole('link', {name: 'Find companies'});
+  const empty = await screen.findByText('No companies match the selected fit filters.');
+  const find = within(empty).getByRole('link', {name: 'Find companies'});
+  expect(find).toHaveAttribute('href', detailPath + '/discover');
   const add = screen.getByRole('link', {name: 'Add candidates'});
   expect(find.compareDocumentPosition(add) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   fireEvent.click(find);
@@ -81,10 +83,12 @@ test('load more preserves selection and sends registry identities and verbatim f
   const nextQuote = deferredResponse();
   const quotes = [json(quote), nextQuote.response];
   const run = deferredResponse();
+  const canonicalIds = [uuid(703), uuid(704)];
   const calls = fakeApi({
     ...sessionRoutes, [discovery]: () => searches.shift()!,
     [quoteRoute]: () => quotes.shift()!,
     [runRoute]: () => run.response,
+    'POST /api/v1/companies/names': () => json({names: {[canonicalIds[0]!]: 'Acme HVAC LLC', [canonicalIds[1]!]: 'Miami HVAC LLC'}}),
   });
   renderApp(detailPath + '/discover');
   const acme = await screen.findByRole('checkbox', {name: 'Select Acme HVAC from Florida DBPR (TAMPA, license 0601)'});
@@ -103,8 +107,14 @@ test('load more preserves selection and sends registry identities and verbatim f
     expect(filters.getByLabelText(control)).toBeDisabled();
   }
   expect(filters.getByRole('button', {name: 'Search registry'})).toBeDisabled();
-  run.resolve(json(result));
+  run.resolve(json({...result, companies: canonicalIds}));
   await screen.findByRole('heading', {name: 'Run result'});
+  for (const [i, name] of ['Acme HVAC LLC', 'Miami HVAC LLC'].entries()) {
+    expect(await screen.findByRole('link', {name})).toHaveAttribute('href', '/companies/' + canonicalIds[i]);
+    expect(screen.queryByText(canonicalIds[i]!)).not.toBeInTheDocument();
+  }
+  const namesRequest = calls.find(req => req.url.endsWith('/companies/names'))!;
+  expect(await namesRequest.json()).toEqual({ids: canonicalIds});
   expect(filters.getByRole('button', {name: 'Search registry'})).toBeEnabled();
 
   const expected = [first, second].map(row => ({

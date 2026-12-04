@@ -138,3 +138,57 @@ func (s *server) splitCompany(c *call) (response, error) {
 	}
 	return jsonResponse(200, map[string]string{"new_canonical_id": newID}), nil
 }
+
+func (s *server) companyNames(c *call) (response, error) {
+	var in struct {
+		IDs []string `json:"ids"`
+	}
+	if err := c.decode(&in); err != nil {
+		return response{}, err
+	}
+	if len(in.IDs) == 0 || len(in.IDs) > 500 {
+		return response{}, badRequest("ids must contain between 1 and 500 company UUIDs")
+	}
+	for _, id := range in.IDs {
+		if !validUUID(id) {
+			return response{}, badRequest("ids must contain company UUIDs")
+		}
+	}
+	ctx, ws := c.ctx(), c.key.WorkspaceID
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return response{}, fmt.Errorf("begin company names read: %w", err)
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	rows, err := tx.Query(ctx, `SELECT id::text,display_name FROM canonical_companies
+		WHERE workspace_id=$1 AND id=ANY($2::uuid[])`, ws, in.IDs)
+	if err != nil {
+		return response{}, fmt.Errorf("list company names: %w", err)
+	}
+	names := map[string]string{}
+	var ids []string
+	for rows.Next() {
+		var id, name string
+		if err := rows.Scan(&id, &name); err != nil {
+			rows.Close()
+			return response{}, fmt.Errorf("scan company name: %w", err)
+		}
+		names[id] = name
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return response{}, fmt.Errorf("read company names: %w", err)
+	}
+	tier, err := workspaceTier(ctx, tx, ws)
+	if err != nil {
+		return response{}, err
+	}
+	redacted, err := export.NameRedactions(ctx, tx, ids, tier)
+	if err != nil {
+		return response{}, err
+	}
+	for id := range redacted {
+		names[id] = export.Redacted
+	}
+	return jsonResponse(200, map[string]any{"names": names}), nil
+}

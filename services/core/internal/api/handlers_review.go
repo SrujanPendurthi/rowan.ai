@@ -2,41 +2,118 @@ package api
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/jackc/pgx/v5"
 
 	"rowan.ai/rowan/services/core/internal/db"
+	"rowan.ai/rowan/services/core/internal/export"
+	"rowan.ai/rowan/services/core/internal/quality"
 	"rowan.ai/rowan/services/core/internal/resolver"
 )
 
 type reviewJSON struct {
-	ID                 string   `json:"id"`
-	CanonicalCompanyID string   `json:"canonical_company_id"`
-	SourceRecordID     string   `json:"source_record_id"`
-	SourceSystem       string   `json:"source_system"`
-	ExternalRef        string   `json:"external_ref"`
-	Score              float64  `json:"score"`
-	MatchReasons       []string `json:"match_reasons"`
+	ID                 string             `json:"id"`
+	CanonicalCompanyID string             `json:"canonical_company_id"`
+	SourceRecordID     string             `json:"source_record_id"`
+	SourceSystem       string             `json:"source_system"`
+	ExternalRef        string             `json:"external_ref"`
+	Score              float64            `json:"score"`
+	MatchReasons       []string           `json:"match_reasons"`
+	SourceRecord       reviewRecordJSON   `json:"source_record"`
+	TargetRecords      []reviewRecordJSON `json:"target_records"`
+}
+
+type reviewRecordJSON struct {
+	ID           string `json:"id"`
+	SourceSystem string `json:"source_system"`
+	ExternalRef  string `json:"external_ref"`
+	Name         string `json:"name"`
+	Address      string `json:"address"`
+	City         string `json:"city"`
+	State        string `json:"state"`
+	Principal    string `json:"principal"`
+}
+
+func (r *reviewRecordJSON) redact(fields []string) {
+	if slices.Contains(fields, "legal_name") || slices.Contains(fields, "dba") {
+		r.Name = export.Redacted
+	}
+	if slices.Contains(fields, "address") {
+		r.Address, r.City = export.Redacted, export.Redacted
+	}
+	if slices.Contains(fields, "city") {
+		r.City = export.Redacted
+	}
+	if slices.Contains(fields, "state") {
+		r.State = export.Redacted
+	}
+	if slices.Contains(fields, "principal") {
+		r.Principal = export.Redacted
+	}
 }
 
 func (s *server) reviewQueue(c *call) (response, error) {
+	tier, err := workspaceTier(c.ctx(), s.Pool, c.key.WorkspaceID)
+	if err != nil {
+		return response{}, err
+	}
+	allowed := []string{}
+	for _, policy := range []quality.ExportPolicy{quality.Allow, quality.DealTeamPlus, quality.FundOnly} {
+		if export.Permitted(policy, tier) {
+			allowed = append(allowed, string(policy))
+		}
+	}
+	// Review candidates target a company. Show its current active records alongside the candidate record.
 	rows, err := s.Pool.Query(c.ctx(), `SELECT p.id::text,p.canonical_company_id::text,p.source_record_id::text,
-		r.source_system,r.external_ref,p.score::float8,p.match_reasons
-		FROM possible_match_candidates p JOIN source_records r ON r.id=p.source_record_id
-		WHERE p.workspace_id=$1 AND p.status='pending' ORDER BY p.score DESC, p.id`, c.key.WorkspaceID)
+		p.score::float8,p.match_reasons,r.id::text,r.source_system,r.external_ref,
+		COALESCE(NULLIF(r.payload #>> '{facts,LegalName}',''), r.payload #>> '{facts,DBA}', ''),
+		COALESCE(r.payload #>> '{facts,Address1}',''),
+		COALESCE(r.payload #>> '{raw,raw,city}',r.payload #>> '{raw,city}',''),
+		COALESCE(r.payload #>> '{facts,State}',''),
+		COALESCE(r.payload #>> '{facts,Principal}',''),
+		ARRAY(SELECT c.field_name FROM field_citations c
+			WHERE c.source_record_id=r.id AND NOT (c.export_policy=ANY($2::text[])))
+		FROM possible_match_candidates p
+		JOIN LATERAL (
+			SELECT p.source_record_id
+			UNION ALL
+			SELECT l.source_record_id FROM entity_merge_links l
+			WHERE l.canonical_company_id=p.canonical_company_id AND l.status='active'
+				AND l.source_record_id<>p.source_record_id
+		) records ON true
+		JOIN source_records r ON r.id=records.source_record_id AND r.workspace_id=p.workspace_id
+		WHERE p.workspace_id=$1 AND p.status='pending'
+		ORDER BY p.score DESC,p.id,r.id`, c.key.WorkspaceID, allowed)
 	if err != nil {
 		return response{}, fmt.Errorf("list review queue: %w", err)
 	}
-	list, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (reviewJSON, error) {
-		var r reviewJSON
-		err := row.Scan(&r.ID, &r.CanonicalCompanyID, &r.SourceRecordID, &r.SourceSystem, &r.ExternalRef, &r.Score, &r.MatchReasons)
-		return r, err
-	})
-	if err != nil {
-		return response{}, fmt.Errorf("list review queue: %w", err)
+	defer rows.Close()
+	list := []reviewJSON{}
+	for rows.Next() {
+		var candidate reviewJSON
+		var record reviewRecordJSON
+		var restricted []string
+		if err := rows.Scan(&candidate.ID, &candidate.CanonicalCompanyID, &candidate.SourceRecordID,
+			&candidate.Score, &candidate.MatchReasons, &record.ID, &record.SourceSystem, &record.ExternalRef,
+			&record.Name, &record.Address, &record.City, &record.State, &record.Principal, &restricted); err != nil {
+			return response{}, fmt.Errorf("scan review queue: %w", err)
+		}
+		if len(list) == 0 || list[len(list)-1].ID != candidate.ID {
+			candidate.TargetRecords = []reviewRecordJSON{}
+			list = append(list, candidate)
+		}
+		entry := &list[len(list)-1]
+		record.redact(restricted)
+		if record.ID == entry.SourceRecordID {
+			entry.SourceRecord = record
+			entry.SourceSystem, entry.ExternalRef = record.SourceSystem, record.ExternalRef
+		} else {
+			entry.TargetRecords = append(entry.TargetRecords, record)
+		}
 	}
-	if list == nil {
-		list = []reviewJSON{}
+	if err := rows.Err(); err != nil {
+		return response{}, fmt.Errorf("read review queue: %w", err)
 	}
 	return jsonResponse(200, map[string]any{"candidates": list}), nil
 }

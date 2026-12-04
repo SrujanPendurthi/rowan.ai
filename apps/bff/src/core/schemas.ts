@@ -150,6 +150,19 @@ export const CompanySchema = z.object({
 });
 export type Company = z.infer<typeof CompanySchema>;
 
+export const CompanyNamesSchema = z.object({names: z.record(z.uuid(), z.string())});
+
+const reviewRecord = z.object({
+  id: z.uuid(),
+  source_system: z.string(),
+  external_ref: z.string(),
+  name: z.string(),
+  address: z.string(),
+  city: z.string(),
+  state: z.string(),
+  principal: z.string(),
+});
+
 export const ReviewQueueSchema = z.object({
   candidates: z.array(z.object({
     id: z.uuid(),
@@ -159,6 +172,8 @@ export const ReviewQueueSchema = z.object({
     external_ref: z.string(),
     score: z.number(),
     match_reasons: z.array(z.string()),
+    source_record: reviewRecord,
+    target_records: z.array(reviewRecord),
   })),
 });
 export type ReviewQueue = z.infer<typeof ReviewQueueSchema>;

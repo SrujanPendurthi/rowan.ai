@@ -2,7 +2,26 @@ import {expect,test} from 'vitest';
 import {screen,fireEvent,waitFor,within} from '@testing-library/react';
 import {fakeApi,renderApp,json,apiError,sessionRoutes} from './fakeApi.ts';
 const id='00000000-0000-4000-8000-000000000010';
-const candidate={id,canonical_company_id:id,source_record_id:id,source_system:'filing',external_ref:'ref1',score:.7,match_reasons:['name']};
+const source = {id, source_system: 'fl_dbpr', external_ref: 'ref1', name: 'Acme HVAC', address: '1 Main St',
+ city: 'Tampa', state: 'FL', principal: 'Jean Ray'};
+const target = {...source, id: '00000000-0000-4000-8000-000000000020', source_system: 'fl_sunbiz', external_ref: 'filing-1',
+ name: 'Acme LLC', address: '2 Oak St', city: 'Dover', state: 'GA', principal: 'Jane Doe'};
+const candidate = {id, canonical_company_id: id, source_record_id: id, source_system: source.source_system,
+ external_ref: source.external_ref, score: .7, match_reasons: ['name_state'], source_record: source, target_records: [target]};
+
+test('review shows identity evidence from both records alongside the score and reasons', async () => {
+ fakeApi({...sessionRoutes, 'GET /api/v1/review-queue': () => json({candidates: [candidate]})});
+ renderApp('/review');
+ const incoming = await screen.findByRole('group', {name: 'Incoming record'});
+ const existing = screen.getByRole('group', {name: 'Canonical company records'});
+ for (const [group, record] of [[incoming, source], [existing, target]] as const) {
+  for (const value of [record.name, record.address, record.city, record.state, record.principal, record.source_system, record.external_ref]) {
+   expect(within(group).getByText(value)).toBeVisible();
+  }
+ }
+ expect(screen.getByText('0.70')).toBeVisible();
+ expect(screen.getByText('name_state')).toBeVisible();
+});
 test.each([['Merge','merge'],['Keep separate','reject']])('%s resolves with key and removes row',async(label,action)=>{
  const calls=fakeApi({...sessionRoutes,'GET /api/v1/review-queue':()=>json({candidates:[candidate]}),
  ['POST /api/v1/review-queue/'+id+'/resolve']:()=>json({candidate_id:id,status:action==='merge'?'merged':'rejected'})});
@@ -62,7 +81,8 @@ test('review retries a 502 followed by a 429 with the original key and body', as
 test('a pending review key survives working on another item and is scoped to its action', async () => {
  const second = '00000000-0000-4000-8000-000000000011';
  const calls = fakeApi({...sessionRoutes,
-  'GET /api/v1/review-queue': () => json({candidates: [candidate, {...candidate, id: second, external_ref: 'ref2'}]}),
+  'GET /api/v1/review-queue': () => json({candidates: [candidate, {...candidate, id: second, external_ref: 'ref2',
+   source_record: {...source, id: second, external_ref: 'ref2'}}]}),
   ['POST /api/v1/review-queue/' + id + '/resolve']: () => { throw new TypeError('offline'); },
   ['POST /api/v1/review-queue/' + second + '/resolve']: () => json({candidate_id: second, status: 'merged'}),
  });

@@ -96,6 +96,12 @@ func TestCrossWorkspace404(t *testing.T) {
 	wantStatus(t, e.do("GET", "/v1/companies/"+company, tok1, "", nil), 200)
 
 	wantError(t, e.do("GET", "/v1/companies/"+company, tok2, "", nil), 404, "not_found")
+	names := e.do("POST", "/v1/companies/names", tok2, "", cand{"ids": []string{company}})
+	wantStatus(t, names, 200)
+	if got := sub[map[string]any](t, decode(t, names), "names"); len(got) != 0 {
+		t.Fatalf("foreign workspace names = %v", got)
+	}
+	wantError(t, e.do("POST", "/v1/companies/names", tok1, "", cand{"ids": []string{"bad-id"}}), 400, "invalid_request")
 	wantError(t, e.do("GET", "/v1/buy-boxes/"+bb, tok2, "", nil), 404, "not_found")
 	wantError(t, e.do("GET", "/v1/buy-boxes/"+bb+"/evaluations", tok2, "", nil), 404, "not_found")
 	wantError(t, e.do("POST", "/v1/discovery/search", tok2, "", cand{"buy_box_id": bb}), 404, "not_found")
@@ -231,10 +237,15 @@ func TestQuoteIsFree(t *testing.T) {
 func TestReviewQueueResolve(t *testing.T) {
 	e := newEnv(t)
 	ws, keyID, token := e.tenant(ledger.Solo)
-	e.ingest(ws, resolver.SourceRecordInput{SourceSystem: "filing", ExternalRef: "first",
-		Facts: resolver.RecordFacts{LegalName: "Acme LLC", State: "TX"}})
-	e.ingest(ws, resolver.SourceRecordInput{SourceSystem: "filing", ExternalRef: "second",
-		Facts: resolver.RecordFacts{LegalName: "Other Corp", DBA: "ACME", State: "tx"}})
+	first := e.ingest(ws, resolver.SourceRecordInput{SourceSystem: "fl_sunbiz", ExternalRef: "first",
+		Facts:   resolver.RecordFacts{LegalName: "Acme LLC", State: "TX", Address1: "1 Main St", Principal: "Jane Doe"},
+		Payload: json.RawMessage(`{"raw":{"city":"Austin"}}`),
+		Citations: []quality.Citation{
+			citation("principal", `"Jane Doe"`, quality.VerifiedFiling, quality.FundOnly),
+		}})
+	second := e.ingest(ws, resolver.SourceRecordInput{SourceSystem: "fl_dbpr", ExternalRef: "second",
+		Facts:   resolver.RecordFacts{LegalName: "Other Corp", DBA: "ACME", State: "tx", Address1: "2 Oak St", Principal: "Jean Ray"},
+		Payload: json.RawMessage(`{"city":"Dallas"}`)})
 
 	rec := e.do("GET", "/v1/review-queue", token, "", nil)
 	wantStatus(t, rec, 200)
@@ -246,6 +257,27 @@ func TestReviewQueueResolve(t *testing.T) {
 	id := str(t, item, "id")
 	if item["score"] == nil || item["match_reasons"] == nil || item["canonical_company_id"] == "" || item["source_record_id"] == "" {
 		t.Fatalf("item = %v", item)
+	}
+	incoming := sub[map[string]any](t, item, "source_record")
+	peers := sub[[]any](t, item, "target_records")
+	if len(peers) != 1 {
+		t.Fatalf("target records = %v", peers)
+	}
+	target := peers[0].(map[string]any)
+	for _, record := range []struct {
+		got  map[string]any
+		want map[string]string
+	}{
+		{incoming, map[string]string{"id": second.SourceRecordID, "source_system": "fl_dbpr", "external_ref": "second",
+			"name": "Other Corp", "address": "2 Oak St", "city": "Dallas", "state": "tx", "principal": "Jean Ray"}},
+		{target, map[string]string{"id": first.SourceRecordID, "source_system": "fl_sunbiz", "external_ref": "first",
+			"name": "Acme LLC", "address": "1 Main St", "city": "Austin", "state": "TX", "principal": "[REDACTED]"}},
+	} {
+		for key, want := range record.want {
+			if got := record.got[key]; got != want {
+				t.Errorf("%s for %v = %v, want %q", key, record.got["id"], got, want)
+			}
+		}
 	}
 
 	wantError(t, e.do("POST", "/v1/review-queue/"+id+"/resolve", token, "r0", cand{"action": "bogus"}), 400, "invalid_request")

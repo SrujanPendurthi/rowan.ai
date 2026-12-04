@@ -11,12 +11,15 @@ export function BuyBoxDetailPage() {
   useEffect(()=>{let active=true;setBox(undefined);setBoxError(undefined);void api('/v1/buy-boxes/'+id,BuyBoxSchema).then(b=>{if(active)setBox(b);}).catch(e=>{if(active)setBoxError(e);});return()=>{active=false;};},[id]);
   useEffect(()=>{let active=true;setDiscoveryError(undefined);setLeads(undefined);if(!fit.length)return;void api('/v1/discovery/search',DiscoveryResultSchema,{method:'POST',body:{buy_box_id:id,fit}})
     .then(r=>{if(active)setLeads(r);}).catch(e=>{if(active)setDiscoveryError(e);});return()=>{active=false;};},[id,fit]);
+  const empty = fit.length > 0 && leads?.results.length === 0;
+  const findCompanies = <Link to={'/buy-boxes/'+id+'/discover'}>Find companies</Link>;
   return <><ErrorPanel error={boxError}/><h1>{box?.name??'Buy-Box'}</h1><p>{box&&criteriaSummary(box.criteria)}</p><p>{box?.thesis_notes}</p>
-    <Link to={'/buy-boxes/'+id+'/discover'}>Find companies</Link>{' '}<Link to={'/buy-boxes/'+id+'/enrich'}>Add candidates</Link>{' '}<Link to={'/exports?buy_box='+id}>Export</Link>
+    {empty ? <p>No companies match the selected fit filters. {findCompanies}</p> : findCompanies}{' '}
+    <Link to={'/buy-boxes/'+id+'/enrich'}>Add candidates</Link>{' '}<Link to={'/exports?buy_box='+id}>Export</Link>
     <fieldset><legend>Fit</legend>{['match','partial_unverified','fail'].map(f=><label key={f}><input type="checkbox" checked={fit.includes(f)}
       onChange={()=>setFit(fit.includes(f)?fit.filter(v=>v!==f):[...fit,f])}/>{f}</label>)}</fieldset>
-    {!fit.length&&<p>Select at least one fit.</p>}<ErrorPanel error={discoveryError}/><table><thead><tr><th>Company</th><th>Fit</th><th>Score</th><th>Criteria</th></tr></thead>
+    {!fit.length&&<p>Select at least one fit.</p>}<ErrorPanel error={discoveryError}/>{!empty && <table><thead><tr><th>Company</th><th>Fit</th><th>Score</th><th>Criteria</th></tr></thead>
       <tbody>{fit.length>0&&leads?.results.map(c=><tr key={c.id}><td><Link to={'/companies/'+c.id}>{c.display_name}</Link>{c.pending_review&&<p>Needs review</p>}</td>
       <td><FitBadge fit={c.fit}/></td><td>{c.overall_score.toFixed(2)}</td><td>{c.criteria_breakdown.map((criterion,i)=><div key={i}>
-        {criterion.criterion}<CriterionBadge status={criterion.status}/><QualityBadge status={criterion.data_quality_status}/></div>)}</td></tr>)}</tbody></table></>;
+        {criterion.criterion}<CriterionBadge status={criterion.status}/><QualityBadge status={criterion.data_quality_status}/></div>)}</td></tr>)}</tbody></table>}</>;
 }

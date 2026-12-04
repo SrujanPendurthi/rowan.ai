@@ -5,6 +5,19 @@ import {ReviewQueueSchema,type ReviewQueue} from '../../../bff/src/core/schemas.
 import {api,shouldKeepIdempotencyKey} from '../api/client.ts';
 import {ErrorPanel} from '../ui/ErrorPanel.tsx';
 type ReviewAction = 'merge' | 'reject';
+type ReviewRecord = ReviewQueue['candidates'][number]['source_record'];
+
+function RecordDetails({record}: {record: ReviewRecord}) {
+ const fields = [
+  ['Name', record.name], ['Address', record.address], ['City', record.city],
+  ['State', record.state], ['Principal', record.principal],
+  ['Source', record.source_system], ['Source ID', record.external_ref],
+ ];
+ return <dl className="review-record">{fields.map(([label, value]) => <div key={label}>
+  <dt>{label}</dt><dd>{value || '—'}</dd>
+ </div>)}</dl>;
+}
+
 export function ReviewPage(){
  const [queue,setQueue]=useState<ReviewQueue>();const [error,setError]=useState<unknown>();const [busy,setBusy]=useState<string|null>(null);
  const submissions = useRef(new Map<string, Partial<Record<ReviewAction, string>>>());
@@ -31,8 +44,21 @@ export function ReviewPage(){
   }
  }
  return <><h1>Possible Match / Needs Review</h1><ErrorPanel error={error}/>{queue?.candidates.length===0&&<p>Nothing to review.</p>}
- {queue?.candidates.map(c=><section key={c.id}><h2>{c.source_system}</h2><p>{c.external_ref}</p><p>{c.score.toFixed(2)}</p>
- <p>{c.match_reasons.join(', ')}</p><Link to={'/companies/'+c.canonical_company_id}>Canonical company</Link>
- <button disabled={busy!==null} onClick={()=>void resolve(c.id,'merge')}>Merge</button>
- <button disabled={busy!==null} onClick={()=>void resolve(c.id,'reject')}>Keep separate</button></section>)}</>;
+ {queue?.candidates.map(c=><section key={c.id} className="review-card">
+  <div className="review-comparison">
+   <div role="group" aria-label="Incoming record">
+    <h2>Incoming record</h2>
+    <RecordDetails record={c.source_record}/>
+   </div>
+   <div role="group" aria-label="Canonical company records">
+    <h2><Link to={'/companies/'+c.canonical_company_id}>Canonical company records</Link></h2>
+    {c.target_records.length === 0 && <p>No active source records.</p>}
+    {c.target_records.map(record => <RecordDetails key={record.id} record={record}/>)}
+   </div>
+  </div>
+  <p>Match score <strong>{c.score.toFixed(2)}</strong></p>
+  <p>{c.match_reasons.join(', ')}</p>
+  <button disabled={busy!==null} onClick={()=>void resolve(c.id,'merge')}>Merge</button>
+  <button disabled={busy!==null} onClick={()=>void resolve(c.id,'reject')}>Keep separate</button>
+ </section>)}</>;
 }

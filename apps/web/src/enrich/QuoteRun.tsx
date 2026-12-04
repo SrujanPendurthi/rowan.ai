@@ -1,6 +1,6 @@
-import { useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Link } from 'react-router';
-import { QuoteSchema, EnrichmentRunSchema, type Quote, type EnrichmentRun } from '../../../bff/src/core/schemas.ts';
+import { CompanyNamesSchema, QuoteSchema, EnrichmentRunSchema, type Quote, type EnrichmentRun } from '../../../bff/src/core/schemas.ts';
 import { api, ApiError, isIdempotencyOutcomeUnknown, shouldKeepIdempotencyKey } from '../api/client.ts';
 import { ErrorPanel } from '../ui/ErrorPanel.tsx';
 import type { Candidate } from './candidates.ts';
@@ -9,6 +9,32 @@ type RunBody = {buy_box_id: string | undefined; candidates: Candidate[]};
 type PendingRun = {key: string; outcomeUnknown: boolean};
 function isWorkspaceBusy(error: unknown): boolean {
   return error instanceof ApiError && error.status === 409 && error.code === 'enrichment_busy';
+}
+
+function RunCompanyLinks({ids}: {ids: string[]}) {
+  const [names, setNames] = useState<Record<string, string>>({});
+  const [error, setError] = useState<unknown>();
+  useEffect(() => {
+    const controller = new AbortController();
+    const batches = [];
+    for (let start = 0; start < ids.length; start += 500) {
+      batches.push(api('/v1/companies/names', CompanyNamesSchema, {
+        method: 'POST', body: {ids: ids.slice(start, start + 500)}, signal: controller.signal,
+      }));
+    }
+    void Promise.all(batches).then(results => {
+      if (!controller.signal.aborted) {
+        setNames(Object.fromEntries(results.flatMap(({names}) => Object.entries(names))));
+      }
+    }).catch(err => {
+      if (!controller.signal.aborted) setError(err);
+    });
+    return () => controller.abort();
+  }, [ids]);
+  return <>
+    <ErrorPanel error={error}/>
+    <ul>{ids.map(id => <li key={id}><Link to={'/companies/' + id}>{names[id] || 'View company'}</Link></li>)}</ul>
+  </>;
 }
 
 type Props = {
@@ -123,7 +149,7 @@ export function QuoteRun({buyBoxId, getCandidates, quoteDisabled, children}: Pro
       {result.status === 'partial' && <p>Some lookups did not finish; unused credits were refunded.</p>}
       {(['hits','zero_hits','failed','cached','unprocessed','credits_committed','credits_refunded'] as const)
         .map(k => <p key={k}>{k.replaceAll('_', ' ')}: {result[k]}</p>)}
-      {result.companies.map(c => <p key={c}><Link to={'/companies/' + c}>{c}</Link></p>)}
+      {result.companies.length > 0 && <RunCompanyLinks key={result.run_id} ids={result.companies}/>}
     </section>}
   </>;
 }

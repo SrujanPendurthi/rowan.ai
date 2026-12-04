@@ -36,6 +36,11 @@ func TestAPIJSONRedactsByTier(t *testing.T) {
 			if body["display_name"] != tc.wantName {
 				t.Fatalf("display_name = %v", body["display_name"])
 			}
+			names := e.do("POST", "/v1/companies/names", token, "", cand{"ids": []string{id}})
+			wantStatus(t, names, 200)
+			if got := sub[map[string]any](t, decode(t, names), "names")[id]; got != tc.wantName {
+				t.Fatalf("batch display_name = %v", got)
+			}
 			seen := map[string]bool{}
 			for _, c := range body["citations"].([]any) {
 				m := c.(map[string]any)

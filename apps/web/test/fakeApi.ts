@@ -45,6 +45,7 @@ export function deferredResponse() {
 export const sessionRoutes = {
   'GET /api/v1/buy-boxes': () => json({buy_boxes:[]}),
   'GET /api/v1/review-queue': () => json({candidates:[]}),
+  'POST /api/v1/companies/names': () => json({names:{}}),
   'GET /api/me': () => json(account),
   'GET /api/v1/credits': () => json({available:{rollover:0,included:0,topup:100},total:100,month_to_date:{spent:0,cap:100}}),
 };

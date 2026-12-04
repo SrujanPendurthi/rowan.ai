@@ -15,6 +15,9 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-24.04
+    env:
+      TZ: UTC
+      PGTZ: UTC
     services:
       postgres:
         image: postgres:17.9-alpine@sha256:c7526c0f6c3f30260a563d7bcf8ad778effac59a44f8ffa86678c35418338609
@@ -22,6 +25,8 @@ jobs:
           POSTGRES_USER: rowan
           POSTGRES_PASSWORD: rowan
           POSTGRES_DB: rowan
+          TZ: UTC
+          PGTZ: UTC
         ports:
           - 54329:5432
         options: >-
