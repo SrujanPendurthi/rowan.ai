@@ -49,8 +49,10 @@ func (s *server) idempotent(c *call, h handlerFunc) response {
 	sum := sha256.Sum256([]byte(c.r.Method + "\n" + c.r.URL.Path + "\n" + string(c.body)))
 	hash := sum[:]
 	ctx, cancel := context.WithTimeout(c.r.Context(), handlerTimeout)
-	defer cancel()
-	c.r = c.r.WithContext(ctx)
+	orig := c.r
+	c.r = orig.WithContext(ctx)
+	// Restore the caller's request so work after this returns does not inherit a canceled context.
+	defer func() { c.r = orig; cancel() }()
 	replay, claimed, owned, err := s.claim(c, key, hash)
 	if err != nil {
 		return mapError(err)
