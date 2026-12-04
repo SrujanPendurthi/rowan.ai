@@ -15,12 +15,13 @@ Use a fallback when the primary reports a usage limit. Tell the user. Never let 
 ## Loop for one plan task
 
 1. **Slice.** Opus splits the task into slices. A slice is one committable, testable change on the feature branch.
-2. **Build.** Sol implements one slice test-first, runs its tests, commits, and reports the SHA. One delegate per slice.
-3. **Review.** Hydrogen reviews the commit range and re-runs the relevant tests in its own worktree (`role: "review"`, `isolation: "worktree"`). It does not edit.
-4. **Continue.** On a low-risk slice, Sol starts the next slice during the review. On a high-risk slice, Sol waits.
-5. **Route.** Opus discards false findings and puts valid ones in Sol's next brief, blockers first. Findings left after the last slice get a fix slice.
-6. **Accept.** Hydrogen runs the full suite. Opus reads the whole task diff, then accepts it or sends fixes to Sol.
-7. **Document.** Hydrogen updates the README, runbooks and changelogs. Opus checks claims against the code.
+2. **Build.** Sol implements one slice test-first, runs its tests, and leaves the change uncommitted. One delegate per slice.
+3. **Commit.** Hydrogen reads the diff, commits it on the feature branch with a conventional message, and reports the SHA.
+4. **Review.** Hydrogen reviews the commit range and re-runs the relevant tests in its own worktree (`role: "review"`, `isolation: "worktree"`). It does not edit.
+5. **Continue.** On a low-risk slice, Sol starts the next slice after the commit, during the review. On a high-risk slice, Sol waits.
+6. **Route.** Opus discards false findings and puts valid ones in Sol's next brief, blockers first. Findings left after the last slice get a fix slice.
+7. **Accept.** Hydrogen runs the full suite. Opus reads the whole task diff, then accepts it or sends fixes to Sol.
+8. **Document.** Hydrogen updates the README, roadmap, plans, runbooks and changelogs, and commits them. Opus checks claims against the code.
 
 High-risk: auth, sessions, secrets, credit ledger, migrations, entity-resolution thresholds, `UNVERIFIED_LOW_CONFIDENCE` rules, export gating.
 
@@ -32,7 +33,9 @@ Rules:
 - Agents do not message each other. Opus routes findings.
 - Opus does small lookups itself.
 - Briefs exclude secrets and customer data.
-- Plan approval covers feature-branch commits. Merge and push each need the user's request.
+- Hydrogen owns version control: branches, commits, stack order, and rebases of unmerged feature branches. Sol and Opus do not commit.
+- Plan approval covers feature-branch commits. Merge to `main` and push each need the user's request; Hydrogen performs them when asked.
+- Hydrogen commits in the shared checkout only while no other agent writes there.
 
 ## Brief checklist
 

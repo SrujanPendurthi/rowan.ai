@@ -6,8 +6,8 @@ Several agents build **Rowan** (`rowan.ai`) from `PRD.md` and `Architecture.md` 
 | Role | Agent | Owns | Does not do |
 |---|---|---|---|
 | Orchestrator | Opus | User interface, research direction, plans, delegation, end-of-task review, final judgment | Bulk reading, routine code |
-| Analyst and reviewer | Gemini 4 Hydrogen | Large-context digests, docs, independent test runs, log triage, browser click-throughs, lockstep code review | Product code, design decisions, final approval |
-| Implementer | GPT Sol | All product code and its tests | Plans, approval of its own work |
+| Analyst, reviewer, docs and version control | Gemini 4 Hydrogen | Large-context digests, all documentation, branches and commits, independent test runs, log triage, browser click-throughs, lockstep code review | Product code, design decisions, final approval, merge or push without the user's request |
+| Implementer | GPT Sol | All product code and its tests | Plans, approval of its own work, commits, docs |
 
 Handoffs, report formats and fallbacks: `docs/agent-workflow.md`. The rules below apply to every role; reviewers check against them.
 
