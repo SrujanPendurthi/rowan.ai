@@ -23,14 +23,17 @@ func TestResolveAutoMergeOnHardID(t *testing.T) {
 	if first.CanonicalID != second.CanonicalID || second.Decision != AutoMerge || second.Score != .970 || !reflect.DeepEqual(second.Reasons, []string{"hard_id:uei"}) {
 		t.Fatalf("unexpected hard-ID merge: %+v / %+v", first, second)
 	}
-	var mode string
+	var mode, matchedID string
 	var score float64
 	var reasons []string
-	if err := pool.QueryRow(context.Background(), `SELECT merge_mode,merge_confidence_score,match_reasons FROM entity_merge_links WHERE source_record_id=$1`, second.SourceRecordID).Scan(&mode, &score, &reasons); err != nil {
+	if err := pool.QueryRow(context.Background(), `SELECT merge_mode,merge_confidence_score,match_reasons,matched_source_record_id::text FROM entity_merge_links WHERE source_record_id=$1`, second.SourceRecordID).Scan(&mode, &score, &reasons, &matchedID); err != nil {
 		t.Fatal(err)
 	}
 	if mode != "auto" || score != .97 || !reflect.DeepEqual(reasons, second.Reasons) {
 		t.Fatalf("incorrect persisted link: %s %v %v", mode, score, reasons)
+	}
+	if matchedID != first.SourceRecordID {
+		t.Fatalf("matched source record = %s, want %s", matchedID, first.SourceRecordID)
 	}
 }
 
@@ -98,7 +101,7 @@ func TestResolveReviewMerge(t *testing.T) {
 	if err := review(t, pool, second.ReviewCandidateID, "merge", now); err != nil {
 		t.Fatal(err)
 	}
-	if n := countSQL(t, pool, `SELECT count(*) FROM entity_merge_links WHERE id=$1 AND canonical_company_id=$2 AND merge_mode='manual' AND merge_confidence_score=.650 AND match_reasons=ARRAY['dba_legal_state']`, linkID, first.CanonicalID); n != 1 {
+	if n := countSQL(t, pool, `SELECT count(*) FROM entity_merge_links WHERE id=$1 AND canonical_company_id=$2 AND merge_mode='manual' AND merge_confidence_score=.650 AND match_reasons=ARRAY['dba_legal_state'] AND matched_source_record_id IS NULL`, linkID, first.CanonicalID); n != 1 {
 		t.Fatal("manual merge did not update existing link")
 	}
 	if n := countSQL(t, pool, `SELECT count(*) FROM canonical_companies WHERE id=$1`, second.CanonicalID); n != 0 {
@@ -501,12 +504,21 @@ func TestResolveReviewRetainedCompanyReevaluated(t *testing.T) {
 	first, second, in := seedReview(t, pool, w)
 	in.Citations[0].Status = quality.VerifiedFiling
 	in.Payload = json.RawMessage(`{"changed":true}`)
+	in.Facts.Principal = "Jane Doe"
 	ingest(t, pool, in)
-	third := ingest(t, pool, recordInput(w, "third", RecordFacts{}))
-	execSQL(t, pool, `UPDATE entity_merge_links SET canonical_company_id=$1 WHERE source_record_id=$2`, second.CanonicalID, third.SourceRecordID)
+	third := ingest(t, pool, recordInput(w, "third", RecordFacts{LegalName: "Other Corp", State: "TX", Principal: "Jane Doe"}))
+	if got := seedID(t, pool, `SELECT matched_source_record_id::text FROM entity_merge_links
+		WHERE source_record_id=$1`, third.SourceRecordID); got != second.SourceRecordID {
+		t.Fatalf("third record matched %s, want %s", got, second.SourceRecordID)
+	}
 	now := resolverNow.Add(time.Hour)
 	if err := review(t, pool, second.ReviewCandidateID, "merge", now); err != nil {
 		t.Fatal(err)
+	}
+	if n := countSQL(t, pool, `SELECT count(*) FROM entity_merge_links
+		WHERE source_record_id=$1 AND canonical_company_id=$2 AND matched_source_record_id IS NULL`,
+		third.SourceRecordID, second.CanonicalID); n != 1 {
+		t.Fatal("manual move did not clear match to moved peer")
 	}
 	if n := countSQL(t, pool, `SELECT count(*) FROM canonical_companies WHERE id=$1 AND NOT pending_review`, second.CanonicalID); n != 1 {
 		t.Fatal("retained company missing or still pending")

@@ -212,7 +212,7 @@ func existingLink(ctx context.Context, tx pgx.Tx, recordID string) (ResolveResul
 }
 
 func resolveNewRecord(ctx context.Context, tx pgx.Tx, in SourceRecordInput, recordID string, keys []string, now time.Time) (ResolveResult, error) {
-	result, err := bestCandidate(ctx, tx, in, recordID, keys)
+	result, matchedID, err := bestCandidate(ctx, tx, in, recordID, keys)
 	if err != nil {
 		return ResolveResult{}, err
 	}
@@ -234,9 +234,11 @@ func resolveNewRecord(ctx context.Context, tx pgx.Tx, in SourceRecordInput, reco
 			return ResolveResult{}, fmt.Errorf("create canonical company: %w", err)
 		}
 		mode, linkScore, linkReasons = "seed", 1, []string{"seed"}
+		matchedID = ""
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO entity_merge_links(canonical_company_id,source_record_id,merge_confidence_score,match_reasons,merge_mode,status,created_at)
-		VALUES ($1,$2,$3,$4,$5,'active',$6)`, result.CanonicalID, recordID, linkScore, linkReasons, mode, now)
+	_, err = tx.Exec(ctx, `INSERT INTO entity_merge_links(canonical_company_id,source_record_id,merge_confidence_score,
+		match_reasons,merge_mode,status,created_at,matched_source_record_id)
+		VALUES ($1,$2,$3,$4,$5,'active',$6,NULLIF($7,'')::uuid)`, result.CanonicalID, recordID, linkScore, linkReasons, mode, now, matchedID)
 	if err != nil {
 		return ResolveResult{}, fmt.Errorf("link source record: %w", err)
 	}
@@ -256,14 +258,14 @@ func resolveNewRecord(ctx context.Context, tx pgx.Tx, in SourceRecordInput, reco
 	return result, nil
 }
 
-func bestCandidate(ctx context.Context, tx pgx.Tx, in SourceRecordInput, recordID string, keys []string) (ResolveResult, error) {
+func bestCandidate(ctx context.Context, tx pgx.Tx, in SourceRecordInput, recordID string, keys []string) (ResolveResult, string, error) {
 	// ponytail: payload block_keys has no GIN index; add one when record counts grow.
 	rows, err := tx.Query(ctx, `WITH blocked AS (
 		SELECT DISTINCT l.canonical_company_id FROM source_records s
 		JOIN entity_merge_links l ON l.source_record_id=s.id AND l.status='active'
 		JOIN canonical_companies c ON c.id=l.canonical_company_id AND c.workspace_id=$1
 		WHERE s.workspace_id=$1 AND s.id<>$3 AND (s.payload->'block_keys') ?| $2::text[]
-	) SELECT l.canonical_company_id::text,s.payload->'facts' FROM blocked b
+	) SELECT l.canonical_company_id::text,s.id::text,s.payload->'facts' FROM blocked b
 	JOIN entity_merge_links l ON l.canonical_company_id=b.canonical_company_id AND l.status='active'
 	JOIN source_records s ON s.id=l.source_record_id
 	WHERE NOT EXISTS (
@@ -273,30 +275,32 @@ func bestCandidate(ctx context.Context, tx pgx.Tx, in SourceRecordInput, recordI
 		WHERE other.canonical_company_id=b.canonical_company_id AND other.status='active'
 	) ORDER BY l.canonical_company_id,s.id`, in.WorkspaceID, keys, recordID)
 	if err != nil {
-		return ResolveResult{}, fmt.Errorf("load blocking candidates: %w", err)
+		return ResolveResult{}, "", fmt.Errorf("load blocking candidates: %w", err)
 	}
 	defer rows.Close()
 	best := ResolveResult{Reasons: []string{}}
+	var matchedID string
 	for rows.Next() {
-		var canonicalID string
+		var canonicalID, peerID string
 		var raw []byte
-		if err := rows.Scan(&canonicalID, &raw); err != nil {
-			return ResolveResult{}, fmt.Errorf("scan blocking candidate: %w", err)
+		if err := rows.Scan(&canonicalID, &peerID, &raw); err != nil {
+			return ResolveResult{}, "", fmt.Errorf("scan blocking candidate: %w", err)
 		}
 		var facts RecordFacts
 		if err := json.Unmarshal(raw, &facts); err != nil {
-			return ResolveResult{}, fmt.Errorf("decode blocking candidate facts: %w", err)
+			return ResolveResult{}, "", fmt.Errorf("decode blocking candidate facts: %w", err)
 		}
 		score, reasons := Score(in.Facts, facts)
 		// Ordered rows make equal scores choose the lowest canonical and record IDs.
 		if best.CanonicalID == "" || score > best.Score {
 			best.CanonicalID, best.Score, best.Reasons = canonicalID, score, reasons
+			matchedID = peerID
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return ResolveResult{}, fmt.Errorf("read blocking candidates: %w", err)
+		return ResolveResult{}, "", fmt.Errorf("read blocking candidates: %w", err)
 	}
-	return best, nil
+	return best, matchedID, nil
 }
 
 func replaceCitations(ctx context.Context, tx pgx.Tx, recordID, canonicalID string, citations []quality.Citation) error {
@@ -381,9 +385,15 @@ func ResolveReview(ctx context.Context, tx pgx.Tx, candidateID, action, actor st
 		}
 		status = "merged"
 		_, err = tx.Exec(ctx, `UPDATE entity_merge_links SET canonical_company_id=$2,merge_mode='manual',
-			merge_confidence_score=$3,match_reasons=$4,status='active' WHERE source_record_id=$1`, c.recordID, c.targetID, c.score, c.reasons)
+			merge_confidence_score=$3,match_reasons=$4,status='active',matched_source_record_id=NULL
+			WHERE source_record_id=$1`, c.recordID, c.targetID, c.score, c.reasons)
 		if err != nil {
 			return fmt.Errorf("move reviewed link: %w", err)
+		}
+		if oldID != c.targetID {
+			if err := clearMovedMatches(ctx, tx, oldID, []string{c.recordID}); err != nil {
+				return err
+			}
 		}
 		if _, err := tx.Exec(ctx, `UPDATE field_citations SET canonical_company_id=$2 WHERE source_record_id=$1`, c.recordID, c.targetID); err != nil {
 			return fmt.Errorf("move reviewed citations: %w", err)

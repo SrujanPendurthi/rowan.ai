@@ -9,7 +9,6 @@ import (
 	"io"
 	"math/rand/v2"
 	"os"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -48,7 +47,7 @@ func pilotCmd(ctx context.Context, pool *pgxpool.Pool, args []string, out, summa
 
 type pilotLink struct {
 	id, mode, source, ref, city string
-	createdAt                   time.Time
+	matchedID                   string
 	facts                       resolver.RecordFacts
 	score                       float64
 	reasons                     []string
@@ -82,7 +81,7 @@ const pilotLinksQuery = `WITH companies AS (
 	SELECT DISTINCT canonical_company_id FROM entity_merge_links
 	WHERE status = 'active' AND merge_mode = 'auto' AND merge_confidence_score >= 0.850
 )
-SELECT l.canonical_company_id::text, r.id::text, l.merge_mode, l.created_at, r.source_system, r.external_ref,
+SELECT l.canonical_company_id::text, r.id::text, l.merge_mode, COALESCE(l.matched_source_record_id::text, ''), r.source_system, r.external_ref,
 	COALESCE(r.payload->'facts', '{}'), COALESCE(r.payload #>> '{raw,raw,city}', r.payload #>> '{raw,city}', ''),
 	l.merge_confidence_score, l.match_reasons,
 	EXISTS (SELECT 1 FROM registry_suppressions x WHERE (x.source_system, x.external_ref) = (r.source_system, r.external_ref))
@@ -97,26 +96,6 @@ FROM companies c JOIN entity_merge_links l USING (canonical_company_id)
 JOIN source_records r ON r.id = l.source_record_id
 WHERE l.status = 'active'
 ORDER BY l.canonical_company_id, r.id`
-
-// The link stores its canonical company, score, and rules, but no matched record ID.
-// Only report a pair when one current member could have produced the saved decision.
-func pilotMatchedLink(merged pilotLink, members []pilotLink) (pilotLink, bool) {
-	var matched pilotLink
-	for _, peer := range members {
-		if peer.id == merged.id || peer.createdAt.After(merged.createdAt) {
-			continue
-		}
-		score, reasons := resolver.Score(merged.facts, peer.facts)
-		if score != merged.score || !slices.Equal(reasons, merged.reasons) {
-			continue
-		}
-		if matched.id != "" {
-			return pilotLink{}, false
-		}
-		matched = peer
-	}
-	return matched, matched.id != ""
-}
 
 func pilotMergeSample(ctx context.Context, pool *pgxpool.Pool, args []string, summary io.Writer, now func() time.Time) error {
 	fs := newFlags("pilot merge-sample")
@@ -139,13 +118,17 @@ func pilotMergeSample(ctx context.Context, pool *pgxpool.Pool, args []string, su
 	var low, high pilotReservoir
 	var unresolved, restricted int
 	addCompany := func(members []pilotLink) {
+		byID := make(map[string]pilotLink, len(members))
+		for _, member := range members {
+			byID[member.id] = member
+		}
 		seen := make(map[[2]string]bool)
 		for _, merged := range members {
 			if merged.mode != "auto" || resolver.Classify(merged.score) != resolver.AutoMerge {
 				continue
 			}
-			matched, ok := pilotMatchedLink(merged, members)
-			if !ok {
+			matched, ok := byID[merged.matchedID]
+			if !ok || matched.id == merged.id {
 				unresolved++
 				continue
 			}
@@ -172,7 +155,7 @@ func pilotMergeSample(ctx context.Context, pool *pgxpool.Pool, args []string, su
 	for rows.Next() {
 		var company string
 		var link pilotLink
-		if err := rows.Scan(&company, &link.id, &link.mode, &link.createdAt, &link.source, &link.ref,
+		if err := rows.Scan(&company, &link.id, &link.mode, &link.matchedID, &link.source, &link.ref,
 			&link.facts, &link.city, &link.score, &link.reasons, &link.restricted); err != nil {
 			return fmt.Errorf("scan pilot merge link: %w", err)
 		}
@@ -212,7 +195,7 @@ func pilotMergeSample(ctx context.Context, pool *pgxpool.Pool, args []string, su
 		return err
 	}
 	_, err = fmt.Fprintf(summary,
-		"sampled=%d requested=%d below_0.90=%d available_below_0.90=%d seed=%d unresolved=%d restricted=%d; reconstructed pairs, target at least half below 0.90 when available\n",
+		"sampled=%d requested=%d below_0.90=%d available_below_0.90=%d seed=%d unresolved=%d restricted=%d; recorded pairs, target at least half below 0.90 when available\n",
 		len(pairs), *n, lowCount, low.seen, *seed, unresolved, restricted)
 	return err
 }

@@ -53,26 +53,6 @@ func TestPilotRejectsBadOptions(t *testing.T) {
 	}
 }
 
-func TestPilotMatchedLinkRequiresUniqueEvidence(t *testing.T) {
-	facts := resolver.RecordFacts{LegalName: "Acme LLC", Principal: "Jane Doe", State: "FL"}
-	now := time.Now()
-	merged := pilotLink{
-		id: "merged", createdAt: now, facts: facts, score: 0.88,
-		reasons: []string{"name_principal_state", "name_state"},
-	}
-	original := pilotLink{id: "original", createdAt: now, facts: facts}
-	later := pilotLink{id: "later", createdAt: now.Add(time.Second), facts: facts}
-	unrelated := pilotLink{id: "unrelated", createdAt: now.Add(-time.Second)}
-	members := []pilotLink{original, later, unrelated, merged}
-	if got, ok := pilotMatchedLink(merged, members); !ok || got.id != original.id {
-		t.Fatalf("matched %q, ok=%v", got.id, ok)
-	}
-	other := pilotLink{id: "other", createdAt: now.Add(-time.Second), facts: facts}
-	if got, ok := pilotMatchedLink(merged, append(members, other)); ok {
-		t.Fatalf("matched %q despite ambiguous evidence", got.id)
-	}
-}
-
 func TestPilotMergeSample(t *testing.T) {
 	pool := testdb.New(t)
 	makePilotLinks(t, pool)
@@ -93,7 +73,7 @@ func TestPilotMergeSample(t *testing.T) {
 	if again, _ := runSample(5, 42, "repeat.csv"); sample != again {
 		t.Fatal("same seed produced different samples")
 	}
-	if !strings.Contains(summary, "below_0.90=3") || !strings.Contains(summary, "unresolved=2") ||
+	if !strings.Contains(summary, "below_0.90=3") || !strings.Contains(summary, "unresolved=3") ||
 		!strings.Contains(summary, "restricted=1") || !strings.Contains(summary, "seed=42") {
 		t.Fatalf("summary = %q", summary)
 	}
@@ -109,7 +89,8 @@ func TestPilotMergeSample(t *testing.T) {
 	seen := map[string]bool{}
 	low := 0
 	for _, row := range rows[1:] {
-		if row[0] != "fl_sunbiz" || row[1] != row[7] || row[2] != row[8] || row[3] != "Jane Doe" ||
+		if row[0] != "fl_sunbiz" || row[1] != row[7] || (row[2] != row[8] && row[2] != "Renamed Corp") ||
+			(row[3] != "Jane Doe" && row[2] != "Renamed Corp") ||
 			row[4] != "Orlando" || row[5] != "FL" || row[6] != "fl_dbpr" || row[9] != "Jane Doe" ||
 			row[10] != "Tampa" || row[11] != "FL" || row[14] != "" || row[15] != "" || seen[row[1]] {
 			t.Fatalf("invalid sample row %v", row)
@@ -134,8 +115,20 @@ func TestPilotMergeSample(t *testing.T) {
 	}
 	all, summary := runSample(200, 42, "all.csv")
 	rows, err = csv.NewReader(strings.NewReader(all)).ReadAll()
-	if err != nil || len(rows) != 13 || !strings.Contains(summary, "below_0.90=6") {
+	if err != nil || len(rows) != 14 || !strings.Contains(summary, "below_0.90=6") {
 		t.Fatalf("short population: %d CSV rows, summary=%q, err=%v", len(rows), summary, err)
+	}
+	pairs := make(map[string][]string)
+	for _, row := range rows[1:] {
+		pairs[row[7]] = row
+	}
+	if row := pairs["company-12"]; row == nil || row[1] != "company-12" || row[2] != "Renamed Corp" {
+		t.Fatalf("sample did not retain the original peer after re-ingest: %v", row)
+	}
+	for _, ref := range []string{"manual-review", "company-13", "company-14", "company-15", "company-16"} {
+		if row := pairs[ref]; row != nil {
+			t.Errorf("unexpected sampled pair: %v", row)
+		}
 	}
 }
 
@@ -169,7 +162,26 @@ func makePilotLinks(t *testing.T, pool *pgxpool.Pool) {
 			}
 			switch i {
 			case 12:
-				_, err := tx.Exec(ctx, "UPDATE entity_merge_links SET merge_mode='manual' WHERE source_record_id=$1", sides[1].record)
+				// Move a genuine review candidate into an existing company.
+				review, err := resolver.Resolve(ctx, tx, resolver.SourceRecordInput{
+					WorkspaceID: ws, SourceSystem: "fl_sunbiz", ExternalRef: "manual-review",
+					Facts: resolver.RecordFacts{LegalName: "Other Corp", DBA: ref, State: "FL"},
+				}, now)
+				if err != nil {
+					return err
+				}
+				if review.Decision != resolver.Review {
+					return fmt.Errorf("manual move fixture: got %v", review.Decision)
+				}
+				if err := resolver.ResolveReview(ctx, tx, review.ReviewCandidateID, "merge", "pilot", now); err != nil {
+					return err
+				}
+				// The auto pair remains valid, even if the stored peer's facts change.
+				_, err = resolver.Resolve(ctx, tx, resolver.SourceRecordInput{
+					WorkspaceID: ws, SourceSystem: "fl_sunbiz", ExternalRef: ref,
+					Facts:   resolver.RecordFacts{LegalName: "Renamed Corp", State: "FL"},
+					Payload: json.RawMessage(`{"raw":{"city":"Orlando"}}`),
+				}, now)
 				if err != nil {
 					return err
 				}
@@ -177,13 +189,27 @@ func makePilotLinks(t *testing.T, pool *pgxpool.Pool) {
 				if _, err := resolver.Split(ctx, tx, sides[1].canonical, []string{sides[0].record}, "pilot", "test", now); err != nil {
 					return err
 				}
-			case 14, 15:
-				// 0.850 is eligible but unsupported by current facts. 0.550 is ineligible.
-				score := 0.850
-				if i == 15 {
-					score = 0.550
+				var cleared bool
+				if err := tx.QueryRow(ctx, `SELECT matched_source_record_id IS NULL FROM entity_merge_links
+					WHERE source_record_id=$1`, sides[1].record).Scan(&cleared); err != nil {
+					return err
 				}
-				if _, err := tx.Exec(ctx, "UPDATE entity_merge_links SET merge_confidence_score=$1 WHERE source_record_id=$2", score, sides[1].record); err != nil {
+				if !cleared {
+					return errors.New("split did not clear match to moved peer")
+				}
+				// The sampler must also reject a stale pointer to an active record in another company.
+				if _, err := tx.Exec(ctx, `UPDATE entity_merge_links SET matched_source_record_id=$2
+					WHERE source_record_id=$1`, sides[1].record, sides[0].record); err != nil {
+					return err
+				}
+			case 14:
+				// Legacy auto link with no saved match.
+				if _, err := tx.Exec(ctx, "UPDATE entity_merge_links SET matched_source_record_id=NULL WHERE source_record_id=$1", sides[1].record); err != nil {
+					return err
+				}
+			case 15:
+				// Simulate a stale pointer to an inactive member of the same company.
+				if _, err := tx.Exec(ctx, "UPDATE entity_merge_links SET status='split' WHERE source_record_id=$1", sides[0].record); err != nil {
 					return err
 				}
 			case 16:

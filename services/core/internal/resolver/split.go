@@ -78,9 +78,12 @@ func Split(ctx context.Context, tx pgx.Tx, canonicalID string, sourceRecordIDs [
 	if err != nil {
 		return "", fmt.Errorf("create split canonical: %w", err)
 	}
-	if _, err := tx.Exec(ctx, `UPDATE entity_merge_links SET canonical_company_id=$2,merge_mode='manual',status='active'
+	if _, err := tx.Exec(ctx, `UPDATE entity_merge_links SET canonical_company_id=$2,merge_mode='manual',status='active',matched_source_record_id=NULL
 		WHERE source_record_id=ANY($1::uuid[])`, sourceRecordIDs, newID); err != nil {
 		return "", fmt.Errorf("move split links: %w", err)
+	}
+	if err := clearMovedMatches(ctx, tx, canonicalID, sourceRecordIDs); err != nil {
+		return "", err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE field_citations SET canonical_company_id=$2 WHERE source_record_id=ANY($1::uuid[])`, sourceRecordIDs, newID); err != nil {
 		return "", fmt.Errorf("move split citations: %w", err)
@@ -113,6 +116,16 @@ func Split(ctx context.Context, tx pgx.Tx, canonicalID string, sourceRecordIDs [
 		}
 	}
 	return newID, nil
+}
+
+// clearMovedMatches clears pointers from records left behind to their former peers.
+func clearMovedMatches(ctx context.Context, tx pgx.Tx, oldCompanyID string, movedRecordIDs []string) error {
+	_, err := tx.Exec(ctx, `UPDATE entity_merge_links SET matched_source_record_id=NULL
+		WHERE canonical_company_id=$1 AND matched_source_record_id=ANY($2::uuid[])`, oldCompanyID, movedRecordIDs)
+	if err != nil {
+		return fmt.Errorf("clear matches to moved records: %w", err)
+	}
+	return nil
 }
 
 func activeRecordIDs(ctx context.Context, tx pgx.Tx, canonicalID string) ([]string, error) {
