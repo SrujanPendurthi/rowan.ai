@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"fmt"
 	"slices"
 
@@ -54,7 +55,14 @@ func (r *reviewRecordJSON) redact(fields []string) {
 }
 
 func (s *server) reviewQueue(c *call) (response, error) {
-	tier, err := workspaceTier(c.ctx(), s.Pool, c.key.WorkspaceID)
+	ctx, ws := c.ctx(), c.key.WorkspaceID
+	// Read the workspace tier and review citations from the same snapshot.
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return response{}, fmt.Errorf("begin review queue read: %w", err)
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	tier, err := workspaceTier(ctx, tx, ws)
 	if err != nil {
 		return response{}, err
 	}
@@ -65,7 +73,7 @@ func (s *server) reviewQueue(c *call) (response, error) {
 		}
 	}
 	// Review candidates target a company. Show its current active records alongside the candidate record.
-	rows, err := s.Pool.Query(c.ctx(), `SELECT p.id::text,p.canonical_company_id::text,p.source_record_id::text,
+	rows, err := tx.Query(ctx, `SELECT p.id::text,p.canonical_company_id::text,p.source_record_id::text,
 		p.score::float8,p.match_reasons,r.id::text,r.source_system,r.external_ref,
 		COALESCE(NULLIF(r.payload #>> '{facts,LegalName}',''), r.payload #>> '{facts,DBA}', ''),
 		COALESCE(r.payload #>> '{facts,Address1}',''),
@@ -84,7 +92,7 @@ func (s *server) reviewQueue(c *call) (response, error) {
 		) records ON true
 		JOIN source_records r ON r.id=records.source_record_id AND r.workspace_id=p.workspace_id
 		WHERE p.workspace_id=$1 AND p.status='pending'
-		ORDER BY p.score DESC,p.id,r.id`, c.key.WorkspaceID, allowed)
+		ORDER BY p.score DESC,p.id,r.id`, ws, allowed)
 	if err != nil {
 		return response{}, fmt.Errorf("list review queue: %w", err)
 	}

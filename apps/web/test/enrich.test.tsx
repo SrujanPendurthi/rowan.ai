@@ -264,6 +264,7 @@ test('navigating between enrichment forms cannot reuse a pending key for another
  const other = '00000000-0000-4000-8000-000000000011';
  let attempts = 0;
  const calls = fakeApi({
+  'POST /api/v1/companies/names': () => json({names: {[id]: 'Acme LLC'}}),
   'POST /api/v1/enrichment/quote': () => json(quote),
   'POST /api/v1/enrichment/run': () => {
    if (attempts++ === 0) throw new TypeError('offline');
@@ -281,7 +282,7 @@ test('navigating between enrichment forms cannot reuse a pending key for another
  expect(screen.queryByRole('button', {name: 'Retry'})).not.toBeInTheDocument();
  await getQuote();
  fireEvent.click(screen.getByRole('button', {name: 'Run enrichment'}));
- await screen.findByRole('heading', {name: 'Run result'});
+ expect(await screen.findByRole('link', {name: 'Acme LLC'})).toHaveAttribute('href', '/companies/' + id);
  const [first, second] = calls.filter(c => c.url.endsWith('/enrichment/run'));
  expect(second!.headers.get('Idempotency-Key')).toBeTruthy();
  expect(second!.headers.get('Idempotency-Key')).not.toBe(first!.headers.get('Idempotency-Key'));

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -92,16 +93,16 @@ func TestCrossWorkspace404(t *testing.T) {
 	_, _, tok1 := e.tenant(ledger.Solo)
 	_, _, tok2 := e.tenant(ledger.Solo)
 	company := e.runCompany(tok1, "k1")
+	otherCompany := e.runCompany(tok2, "k1")
 	bb := e.buyBox(tok1, "kb")
 	wantStatus(t, e.do("GET", "/v1/companies/"+company, tok1, "", nil), 200)
 
 	wantError(t, e.do("GET", "/v1/companies/"+company, tok2, "", nil), 404, "not_found")
-	names := e.do("POST", "/v1/companies/names", tok2, "", cand{"ids": []string{company}})
+	names := e.do("POST", "/v1/companies/names", tok2, "", cand{"ids": []string{otherCompany, company}})
 	wantStatus(t, names, 200)
-	if got := sub[map[string]any](t, decode(t, names), "names"); len(got) != 0 {
-		t.Fatalf("foreign workspace names = %v", got)
+	if got := sub[map[string]any](t, decode(t, names), "names"); len(got) != 1 || got[otherCompany] != "Zephyr Plumbing LLC" {
+		t.Fatalf("expected only the caller's company in names, got %v", got)
 	}
-	wantError(t, e.do("POST", "/v1/companies/names", tok1, "", cand{"ids": []string{"bad-id"}}), 400, "invalid_request")
 	wantError(t, e.do("GET", "/v1/buy-boxes/"+bb, tok2, "", nil), 404, "not_found")
 	wantError(t, e.do("GET", "/v1/buy-boxes/"+bb+"/evaluations", tok2, "", nil), 404, "not_found")
 	wantError(t, e.do("POST", "/v1/discovery/search", tok2, "", cand{"buy_box_id": bb}), 404, "not_found")
@@ -110,6 +111,23 @@ func TestCrossWorkspace404(t *testing.T) {
 	wantError(t, e.do("POST", "/v1/exports", tok2, "x1", cand{"buy_box_id": bb, "columns": []string{"state"}}), 404, "not_found")
 	// Malformed ids are not found, not server errors.
 	wantError(t, e.do("GET", "/v1/companies/not-a-uuid", tok1, "", nil), 404, "not_found")
+}
+
+func TestCompanyNamesRejectsInvalidIDs(t *testing.T) {
+	e := newEnv(t)
+	_, _, token := e.tenant(ledger.Solo)
+	for _, tc := range []struct {
+		name string
+		ids  []string
+	}{
+		{"empty", []string{}},
+		{"over limit", slices.Repeat([]string{"00000000-0000-4000-8000-000000000001"}, 501)},
+		{"non-UUID", []string{"bad-id"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wantError(t, e.do("POST", "/v1/companies/names", token, "", cand{"ids": tc.ids}), 400, "invalid_request")
+		})
+	}
 }
 
 func TestBuyBoxCreateAndGet(t *testing.T) {
