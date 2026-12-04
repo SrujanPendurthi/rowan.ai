@@ -5,7 +5,7 @@ const id='00000000-0000-4000-8000-000000000010';
 const source = {id, source_system: 'fl_dbpr', external_ref: 'ref1', name: 'Acme HVAC', address: '1 Main St',
  city: 'Tampa', state: 'FL', principal: 'Jean Ray'};
 const target = {...source, id: '00000000-0000-4000-8000-000000000020', source_system: 'fl_sunbiz', external_ref: 'filing-1',
- name: 'Acme LLC', address: '2 Oak St', city: 'Dover', state: 'GA', principal: 'Jane Doe'};
+ name: 'ACME HVAC', address: '2 Oak St', city: 'Dover', state: 'FL', principal: 'Jane Doe'};
 const candidate = {id, canonical_company_id: id, source_record_id: id, source_system: source.source_system,
  external_ref: source.external_ref, score: .7, match_reasons: ['name_state'], source_record: source, target_records: [target]};
 
@@ -20,7 +20,92 @@ test('review shows identity evidence from both records alongside the score and r
   }
  }
  expect(screen.getByText('0.70')).toBeVisible();
- expect(screen.getByText('name_state')).toBeVisible();
+ expect(screen.getByText('The business names and states match.')).toBeVisible();
+});
+
+test('review explains every kind of resolver reason and preserves unknown codes', async () => {
+ const reasons = {
+  name_zip_contact: 'The business names and ZIP codes match, along with a website or phone number.',
+  name_principal_state: 'The business names, principals, and states match.',
+  name_state: 'The business names and states match.',
+  dba_legal_state: 'One record’s trade name matches the other’s legal name in the same state.',
+  address_suite_mismatch: 'The street address and ZIP code match when suite or unit numbers are ignored.',
+  shared_agent_or_pobox: 'The records share a registered agent or PO box in the same state.',
+  hard_id_conflict: 'The records have different values for the same type of official identifier.',
+  'hard_id:license:fl': 'The records share an official identifier.',
+  seed: 'This record started the company profile.',
+  new_reason: 'new_reason',
+ };
+ fakeApi({...sessionRoutes, 'GET /api/v1/review-queue': () =>
+  json({candidates: [{...candidate, match_reasons: Object.keys(reasons)}]})});
+ renderApp('/review');
+ await screen.findByText('0.70');
+ for (const description of Object.values(reasons)) expect(screen.getByText(description)).toBeVisible();
+});
+
+const mismatched = {
+ ...candidate, score: .6, match_reasons: ['address_suite_mismatch'],
+ source_record: {...source, source_system: 'fl_sunbiz', name: 'BAY ELECTRIC INC'},
+ target_records: [
+  {...source, id: target.id, name: 'BAY ELECTRIC, INC.'},
+  {...source, id: '00000000-0000-4000-8000-000000000030', name: 'BAY BUILDERS LLC'},
+ ],
+};
+
+test.each(['merge', 'reject'] as const)('review requires confirmation only to merge a mismatch (%s)', async action => {
+ const calls = fakeApi({...sessionRoutes, 'GET /api/v1/review-queue': () => json({candidates: [mismatched]}),
+  ['POST /api/v1/review-queue/' + id + '/resolve']: () => json({candidate_id: id, status: action === 'merge' ? 'merged' : 'rejected'}),
+ });
+ renderApp('/review');
+ const warning = await screen.findByRole('alert');
+ expect(warning).toHaveTextContent(/Different legal names.*BAY ELECTRIC INC vs BAY BUILDERS LLC/);
+ expect(warning).toHaveTextContent('Same owner or address can mean two separate businesses.');
+ expect(screen.getByText('0.60')).toBeVisible();
+ const merge = screen.getByRole('button', {name: 'Merge'});
+ const keepSeparate = screen.getByRole('button', {name: 'Keep separate'});
+ const confirmation = screen.getByRole('checkbox', {name: 'These are the same business'});
+ expect(confirmation).not.toBeChecked();
+ expect(merge).toBeDisabled();
+ fireEvent.click(merge);
+ expect(calls.some(call => call.method === 'POST')).toBe(false);
+ expect(keepSeparate).toBeEnabled();
+ if (action === 'merge') {
+  fireEvent.click(confirmation);
+  expect(merge).toBeEnabled();
+  fireEvent.click(confirmation);
+  expect(merge).toBeDisabled();
+  fireEvent.click(confirmation);
+  fireEvent.click(merge);
+ } else {
+  fireEvent.click(keepSeparate);
+ }
+ await screen.findByText('Nothing to review.');
+ const posts = calls.filter(call => call.method === 'POST');
+ expect(posts).toHaveLength(1);
+ expect(await posts[0]!.json()).toEqual({action});
+});
+
+test.each([
+ ['Acme HVAC P.A.', 'ACME HVAC, P.L.L.C.', 'Different entity types'],
+ ['Acme HVAC LLC', 'Acme Plumbing LLC', 'Different legal names'],
+ ['Acme HVAC LLC', 'Acme HVAC', 'Different entity types'],
+ ['Acme HVAC, L. L. C.', 'ACME HVAC LLC', ''],
+ ['Acme HVAC, Incorporated', 'ACME HVAC Inc.', ''],
+ ['[REDACTED]', 'ACME HVAC LLC', ''],
+ ['Acme HVAC LLC', '', ''],
+])('review compares available names and suffixes for %s and %s', async (incoming, existing, warning) => {
+ fakeApi({...sessionRoutes, 'GET /api/v1/review-queue': () => json({candidates: [{
+  ...candidate, source_record: {...source, name: incoming}, target_records: [{...target, name: existing}],
+ }]})});
+ renderApp('/review');
+ const merge = await screen.findByRole('button', {name: 'Merge'});
+ if (warning) {
+  expect(screen.getByRole('alert')).toHaveTextContent(warning);
+  expect(merge).toBeDisabled();
+ } else {
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  expect(merge).toBeEnabled();
+ }
 });
 test.each([['Merge','merge'],['Keep separate','reject']])('%s resolves with key and removes row',async(label,action)=>{
  const calls=fakeApi({...sessionRoutes,'GET /api/v1/review-queue':()=>json({candidates:[candidate]}),
