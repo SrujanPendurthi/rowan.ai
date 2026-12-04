@@ -74,13 +74,13 @@ test('Buy-Box links to registry discovery before CSV and renders the registry ev
   fireEvent.click(find);
 
   const row = within((await screen.findByRole('rowheader', {name: /Acme HVAC/})).closest('tr')!);
-  for (const text of ['TAMPA', 'FL', 'Florida DBPR', '0601', 'Verified filing', 'Minimum revenue',
+  for (const text of ['TAMPA', 'FL', 'Florida DBPR', '0601', 'Verified filing', 'Minimum revenue ($)',
     'Post-sale proxy (possible name match)', 'Already enriched']) {
     expect(row.getByText(text)).toBeVisible();
   }
   expect(screen.getByRole('checkbox', {name: 'Select Company 2 from SAM.gov'})).toBeVisible();
   expect(screen.getByText('Post-sale proxy (registry record)')).toBeVisible();
-  expect(screen.getByText('Unverified criteria: Minimum revenue.')).toBeVisible();
+  expect(screen.getByText('Unverified criteria: Minimum revenue ($).')).toBeVisible();
   expect(screen.queryByRole('button', {name: 'Load more'})).not.toBeInTheDocument();
 });
 
@@ -227,7 +227,7 @@ test.each([false, true])('new search ignores obsolete load-more with ignoreAbort
 
   current.resolve(page([]));
   await screen.findByText(/No companies match the selected registry filters/);
-  expect(screen.getByText('Buy-Box filters applied: Allowed states.')).toBeVisible();
+  expect(screen.getByText('Buy-Box filters applied: States.')).toBeVisible();
   expect(screen.getByRole('button', {name: 'Get quote'})).toBeDisabled();
   const searches = calls.filter(req => req.url.endsWith('/discovery/candidates'));
   expect(searches[1]!.signal.aborted).toBe(true);

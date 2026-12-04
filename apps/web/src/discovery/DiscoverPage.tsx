@@ -4,6 +4,7 @@ import {
   RegistryLicenseTypesSchema, RegistrySearchPageSchema, type RegistryLicenseTypes, type RegistrySearchPage,
 } from '../../../bff/src/core/schemas.ts';
 import { api } from '../api/client.ts';
+import { criterionLabel } from '../buybox/criteria.ts';
 import { QuoteRun } from '../enrich/QuoteRun.tsx';
 import { QualityBadge } from '../ui/Badges.tsx';
 import { ErrorPanel } from '../ui/ErrorPanel.tsx';
@@ -19,19 +20,8 @@ const defaultFilters: Filters = {sources: ['sam', 'fl_dbpr'], city: '', license_
 const maxSelected = 500;
 const maxLicenseTypes = 50;
 
-const criterionLabels: Record<string, string> = {
-  states_in: 'Allowed states',
-  exclude_states: 'Excluded states',
-  naics_in: 'Allowed industry codes',
-  exclude_naics: 'Excluded industry codes',
-  revenue_min_cents: 'Minimum revenue',
-  revenue_max_cents: 'Maximum revenue',
-  headcount_min: 'Minimum employee count',
-  headcount_max: 'Maximum employee count',
-  contract_value_min_cents: 'Minimum contract value',
-};
 function criterionNames(criteria: string[]) {
-  return criteria.map(key => criterionLabels[key] ?? key.replaceAll('_', ' ')).join(', ');
+  return criteria.map(criterionLabel).join(', ');
 }
 
 export function DiscoverPage() {

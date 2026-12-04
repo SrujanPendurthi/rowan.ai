@@ -2,6 +2,7 @@ import {useEffect,useRef,useState} from 'react';
 import {useSearchParams} from 'react-router';
 import {BuyBoxListSchema,type BuyBoxList} from '../../../bff/src/core/schemas.ts';
 import {api,apiRaw,readResponseText,shouldKeepIdempotencyKey} from '../api/client.ts';
+import {fitLabels} from '../ui/Badges.tsx';
 import {ErrorPanel} from '../ui/ErrorPanel.tsx';
 const allowed=['legal_name','dba','naics','state','zip','address','domain','phone','principal','revenue_cents','headcount','contract_value_cents'];
 export function ExportPage(){
@@ -30,8 +31,8 @@ export function ExportPage(){
  }}>
  <label>Buy-Box<select disabled={busy} value={id} onChange={e=>{setId(e.target.value);changed();}}>
  <option value="">Select a Buy-Box</option>{list?.buy_boxes.map(b=><option key={b.id} value={b.id}>{b.name}</option>)}</select></label>
- <fieldset disabled={busy}><legend>Fit</legend>{['match','partial_unverified','fail'].map(f=><label key={f}><input type="checkbox" checked={fit.includes(f)}
- onChange={()=>{setFit(fit.includes(f)?fit.filter(v=>v!==f):[...fit,f]);changed();}}/>{f}</label>)}</fieldset>
+ <fieldset disabled={busy}><legend>Fit</legend>{Object.entries(fitLabels).map(([f,label])=><label key={f}><input type="checkbox" checked={fit.includes(f)}
+ onChange={()=>{setFit(fit.includes(f)?fit.filter(v=>v!==f):[...fit,f]);changed();}}/>{label}</label>)}</fieldset>
  <fieldset disabled={busy}><legend>Columns</legend>{allowed.map(c=><label key={c}><input type="checkbox" checked={columns.includes(c)}
  onChange={()=>{setColumns(columns.includes(c)?columns.filter(v=>v!==c):[...columns,c]);changed();}}/>{c}</label>)}</fieldset>
  {validation&&<p role="alert">{validation}</p>}<ErrorPanel error={error}/><button disabled={busy}>Export CSV</button>

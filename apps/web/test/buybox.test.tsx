@@ -1,5 +1,5 @@
 import { expect,test } from 'vitest';
-import { screen,fireEvent,waitFor,act } from '@testing-library/react';
+import { screen,fireEvent,waitFor,act,within } from '@testing-library/react';
 import { fakeApi,renderApp,json,apiError,sessionRoutes } from './fakeApi.ts';
 const id='00000000-0000-4000-8000-000000000010';
 export const box={id,name:'FL trades',criteria:{},thesis_notes:'Research',created_at:'2026-11-21T00:00:00Z',updated_at:'2026-11-21T00:00:00Z'};
@@ -51,15 +51,40 @@ test('create retries a 502 with the same key and clears the key on a 400', async
  expect(keys[2]).toBeTruthy();
  expect(keys[2]).not.toBe(keys[1]);
 });
-test('detail shows unverified badge and filter re-queries discovery',async()=>{
+test('detail groups unverified criteria by quality and keeps verified decisions separate', async () => {
+ fakeApi({...sessionRoutes, ['GET /api/v1/buy-boxes/'+id]: () => json(box),
+  'POST /api/v1/discovery/search': () => json({...result('Acme'), results: [{
+   ...result('Acme').results[0], fit: 'partial_unverified',
+   criteria_breakdown: [
+    {criterion: 'naics_in', status: 'MET', data_quality_status: 'verified_filing'},
+    {criterion: 'revenue_min_cents', status: 'UNVERIFIED_LOW_CONFIDENCE', data_quality_status: 'missing'},
+    {criterion: 'headcount_max', status: 'UNVERIFIED_LOW_CONFIDENCE', data_quality_status: 'commercial_estimate'},
+    {criterion: 'exclude_naics', status: 'NOT_MET', data_quality_status: 'verified_filing'},
+    {criterion: 'revenue_max_cents', status: 'UNVERIFIED_LOW_CONFIDENCE', data_quality_status: 'missing'},
+    {criterion: 'headcount_min', status: 'UNVERIFIED_LOW_CONFIDENCE', data_quality_status: 'scraped_web'},
+   ],
+  }]})});
+ renderApp('/buy-boxes/' + id);
+ const row = within((await screen.findByRole('link', {name: 'Acme'})).closest('tr')!);
+ expect(row.getByRole('cell', {name: 'Partial (unverified)'})).toBeVisible();
+ expect(row.getByText('NAICS').parentElement).toHaveTextContent(/NAICS\s*Met\s*Verified filing/);
+ expect(row.getByText('Excluded NAICS').parentElement).toHaveTextContent(/Excluded NAICS\s*Not met\s*Verified filing/);
+ const summary = within(row.getByText('Unverified').parentElement!);
+ expect(summary.getByText('Missing').parentElement).toHaveTextContent('Minimum revenue ($), Maximum revenue ($)');
+ expect(summary.getByText('Commercial estimate').parentElement).toHaveTextContent('Maximum headcount');
+ expect(summary.getByText('Scraped web').parentElement).toHaveTextContent('Minimum headcount');
+ expect(row.getAllByText('Unverified')).toHaveLength(1);
+ expect(row.queryByText(/naics_in|exclude_naics|revenue_min_cents/)).not.toBeInTheDocument();
+});
+test('detail fit filters send enum values and re-query discovery',async()=>{
  const calls=fakeApi({...sessionRoutes,['GET /api/v1/buy-boxes/'+id]:()=>json(box),
  'POST /api/v1/discovery/search':()=>json({buy_box_id:id,results:[{id,display_name:'Acme',pending_review:true,fit:'partial_unverified',
  overall_score:.5,evaluated_at:box.created_at,criteria_breakdown:[{criterion:'revenue_min_cents',status:'UNVERIFIED_LOW_CONFIDENCE',data_quality_status:'commercial_estimate'}]}]})});
  renderApp('/buy-boxes/'+id);await screen.findByText('Unverified');
- fireEvent.click(screen.getByLabelText('fail'));
+ fireEvent.click(screen.getByLabelText('Fail'));
  await waitFor(()=>expect(calls.filter(c=>c.method==='POST')).toHaveLength(2));
  expect(await calls.filter(c=>c.method==='POST')[1]!.json()).toMatchObject({fit:['match','partial_unverified','fail']});
- fireEvent.click(screen.getByLabelText('fail'));
+ fireEvent.click(screen.getByLabelText('Fail'));
  await waitFor(()=>expect(calls.filter(c=>c.method==='POST')).toHaveLength(3));
 });
 
@@ -68,8 +93,8 @@ test('zero fits clears leads and skips discovery',async()=>{
  const calls=fakeApi({...sessionRoutes,['GET /api/v1/buy-boxes/'+id]:()=>json(box),
  'POST /api/v1/discovery/search':()=>json(result('Acme'))});
  renderApp('/buy-boxes/'+id);await screen.findByText('Acme');
- fireEvent.click(screen.getByLabelText('match'));await waitFor(()=>expect(calls.filter(c=>c.method==='POST')).toHaveLength(2));
- fireEvent.click(screen.getByLabelText('partial_unverified'));
+ fireEvent.click(screen.getByLabelText('Match'));await waitFor(()=>expect(calls.filter(c=>c.method==='POST')).toHaveLength(2));
+ fireEvent.click(screen.getByLabelText('Partial (unverified)'));
  expect(screen.getByText('Select at least one fit.')).toBeVisible();expect(screen.queryByText('Acme')).not.toBeInTheDocument();
  expect(calls.filter(c=>c.method==='POST')).toHaveLength(2);
 });
@@ -84,7 +109,7 @@ test('slow old discovery cannot overwrite newer filter results',async()=>{
  fakeApi({...sessionRoutes,['GET /api/v1/buy-boxes/'+id]:()=>json(box),
  'POST /api/v1/discovery/search':()=>++count===1?new Promise<Response>(resolve=>{resolveFirst=resolve;}):json(result('New lead'))});
  renderApp('/buy-boxes/'+id);await screen.findByRole('heading',{name:'FL trades'});
- fireEvent.click(screen.getByLabelText('fail'));await screen.findByText('New lead');
+ fireEvent.click(screen.getByLabelText('Fail'));await screen.findByText('New lead');
  await act(async()=>{resolveFirst(json(result('Old lead')));});
  expect(screen.queryByText('Old lead')).not.toBeInTheDocument();expect(screen.getByText('New lead')).toBeVisible();
 });

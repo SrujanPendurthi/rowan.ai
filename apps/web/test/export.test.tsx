@@ -51,7 +51,11 @@ test('export retries a 502 with the same key and clears the key on a 400', async
  expect(keys[2]).not.toBe(keys[1]);
 });
 
-test.each([['fail', 'fit', ['match', 'fail']], ['revenue_cents', 'columns', ['legal_name', 'state', 'naics', 'revenue_cents']]] as const)(
+test.each([
+ ['Fail', 'fit', ['match', 'fail']],
+ ['Partial (unverified)', 'fit', ['match', 'partial_unverified']],
+ ['revenue_cents', 'columns', ['legal_name', 'state', 'naics', 'revenue_cents']],
+] as const)(
  'changing %s after an unknown outcome sends a different export key', async (label, field, value) => {
   let attempt = 0;
   const calls = fakeApi({...sessionRoutes, 'GET /api/v1/buy-boxes': list,
@@ -91,7 +95,7 @@ test('export keeps its key if the successful response body cannot be read', asyn
 test('no fit blocks export',async()=>{
  const calls=fakeApi({...sessionRoutes,'GET /api/v1/buy-boxes':list});
  renderApp('/exports?buy_box='+id);await screen.findByRole('option',{name:'FL Trades'});
- fireEvent.click(screen.getByLabelText('match'));fireEvent.click(screen.getByRole('button',{name:'Export CSV'}));
+ fireEvent.click(screen.getByLabelText('Match'));fireEvent.click(screen.getByRole('button',{name:'Export CSV'}));
  expect(screen.getByText('Select at least one fit.')).toBeVisible();
  expect(calls.some(c=>c.method==='POST')).toBe(false);
 });
