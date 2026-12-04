@@ -75,7 +75,7 @@ curl -X POST localhost:8080/v1/enrichment/run -H "Authorization: Bearer $KEY" -H
 curl localhost:8080/v1/credits -H "Authorization: Bearer $KEY"
 ```
 
-One credit per billable lookup; zero-hit and failed lookups are refunded. Other routes: `/v1/buy-boxes`, `/v1/discovery/candidates`, `/v1/discovery/search`, `/v1/companies/{id}`, `/v1/companies/{id}/split`, `/v1/review-queue`, `/v1/exports`.
+One credit per billable lookup; zero-hit and failed lookups are refunded. Other routes: `/v1/buy-boxes`, `/v1/discovery/candidates`, `/v1/discovery/search`, `/v1/companies/{id}`, `/v1/companies/names`, `/v1/companies/{id}/split`, `/v1/review-queue`, `/v1/exports`.
 
 ### Registry discovery
 
@@ -103,6 +103,11 @@ curl -X POST localhost:8080/v1/enrichment/run -H "Authorization: Bearer $KEY" -H
 ```
 
 Only one enrichment run per workspace executes at a time. A second run gets `409 enrichment_busy` and charges nothing; retry it with the same key and body.
+
+### Companies and review
+
+- `POST /v1/companies/names`: accepts `{"ids":[...]}` with 1–500 company UUIDs, scoped to the caller's workspace. Returns `{"names":{...}}` with `display_name` redacted (`"[REDACTED]"`) according to tier `export_policy`; foreign or unknown IDs are omitted.
+- `GET /v1/review-queue`: each pending candidate includes `source_record` (the incoming record) and `target_records` (the target company's active source records), with fields redacted according to tier `export_policy`.
 
 ### Idempotency and limits
 
@@ -149,7 +154,7 @@ From the repository root, `make test` runs Go tests with `-race`, BFF type check
 
 ## Web
 
-The React app requires Node >=24. It uses the BFF on the same browser origin; Vite proxies `/api` during development.
+The React app requires Node >=24. It uses the BFF on the same browser origin; Vite proxies `/api` during development. Review cards show the incoming record beside the target company's active records, enrichment results resolve and link company names via `POST /v1/companies/names`, and empty Buy-Box lead lists link to `Find companies`.
 
 Start PostgreSQL and the core from the repository root:
 
