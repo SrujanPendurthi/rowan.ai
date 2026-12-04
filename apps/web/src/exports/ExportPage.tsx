@@ -4,7 +4,7 @@ import {BuyBoxListSchema,type BuyBoxList} from '../../../bff/src/core/schemas.ts
 import {api,apiRaw,readResponseText,shouldKeepIdempotencyKey} from '../api/client.ts';
 import {fitLabels} from '../ui/Badges.tsx';
 import {ErrorPanel} from '../ui/ErrorPanel.tsx';
-const allowed=['legal_name','dba','naics','state','zip','address','domain','phone','principal','revenue_cents','headcount','contract_value_cents'];
+const allowed=['legal_name','dba','naics','state','zip','address','city','domain','phone','principal','revenue_cents','headcount','contract_value_cents'];
 export function ExportPage(){
  const [params]=useSearchParams();const [list,setList]=useState<BuyBoxList>();const [id,setId]=useState(params.get('buy_box')??'');
  const [columns,setColumns]=useState(['legal_name','state','naics']);const [fit,setFit]=useState(['match']);
@@ -17,7 +17,12 @@ export function ExportPage(){
  if(!columns.length){setValidation('Select at least one column.');return;}if(!id){setValidation('Select a Buy-Box.');return;}
  setValidation('');setError(undefined);setRedacted('');setBusy(true);key.current??=crypto.randomUUID();
  try{
-  const res=await apiRaw('/v1/exports',{method:'POST',body:{buy_box_id:id,columns,fit},idempotencyKey:key.current});
+  const exportColumns = columns.filter(column => column !== 'city');
+  if (columns.includes('city')) {
+   const address = exportColumns.indexOf('address');
+   exportColumns.splice(address === -1 ? columns.indexOf('city') : address + 1, 0, 'city');
+  }
+  const res=await apiRaw('/v1/exports',{method:'POST',body:{buy_box_id:id,columns:exportColumns,fit},idempotencyKey:key.current});
   const csv=await readResponseText(res);
   const fields=res.headers.get('X-Rowan-Redacted-Fields')?.split(',').map(f=>f.trim()).filter(Boolean).join(', ')??'';
   const url=URL.createObjectURL(new Blob([csv],{type:'text/csv'}));

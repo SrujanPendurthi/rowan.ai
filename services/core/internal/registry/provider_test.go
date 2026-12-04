@@ -74,14 +74,20 @@ func TestLookupByID(t *testing.T) {
 	if len(recs[0].Citations) == 0 || len(recs[0].Payload) == 0 {
 		t.Fatal("missing citations or payload")
 	}
-	primaryNAICS := false
+	primaryNAICS, city := false, false
 	for _, c := range recs[0].Citations {
 		if c.FieldName == "primary_naics" && string(c.Value) == `"238220"` {
 			primaryNAICS = true
 		}
+		if c.FieldName == "city" && string(c.Value) == `"TAMPA"` {
+			city = true
+		}
 		if c.Status != quality.VerifiedFiling || c.ExportPolicy != quality.Allow || c.TableName != "sam_public_v2" || c.SourceRef != "sam_public_v2.dat" {
 			t.Fatalf("citation %+v", c)
 		}
+	}
+	if !city {
+		t.Fatal("missing SAM city citation")
 	}
 	result := evaluate.Evaluate(evaluate.Criteria{NAICSIn: []string{"23822"}}, recs[0].Citations)
 	if !primaryNAICS || result.Fit != evaluate.FitMatch || len(result.Criteria) != 1 ||

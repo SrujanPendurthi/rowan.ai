@@ -138,7 +138,7 @@ func citations(system, file string, loaded time.Time, e Entity) []quality.Citati
 	meta := LoadMeta{SourceSystem: system, FileName: file, TableName: registryTables[system], LoadedAt: loaded}
 	f := e.Facts
 	fields := []struct{ name, value string }{
-		{"legal_name", f.LegalName}, {"dba", f.DBA}, {"address", f.Address1}, {"zip", f.Zip}, {"state", f.State},
+		{"legal_name", f.LegalName}, {"dba", f.DBA}, {"address", f.Address1}, {"city", e.Raw["city"]}, {"zip", f.Zip}, {"state", f.State},
 		{"principal", f.Principal}, {"registered_agent", f.RegisteredAgent}, {"domain", f.Domain},
 	}
 	for _, k := range []string{"primary_naics", "status", "primary_status"} {

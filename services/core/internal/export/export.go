@@ -58,7 +58,7 @@ func Permitted(p quality.ExportPolicy, t ledger.Tier) bool {
 
 func validate(req Request) error {
 	allowed := map[string]bool{"legal_name": true, "dba": true, "naics": true, "state": true, "zip": true,
-		"address": true, "domain": true, "phone": true, "principal": true, "revenue_cents": true, "headcount": true, "contract_value_cents": true}
+		"address": true, "city": true, "domain": true, "phone": true, "principal": true, "revenue_cents": true, "headcount": true, "contract_value_cents": true}
 	// Unknown columns take precedence and are rejected before any I/O.
 	for _, col := range req.Columns {
 		if !allowed[col] {

@@ -32,6 +32,20 @@ test('export 400 message inline',async()=>{
  renderApp('/exports?buy_box='+id);await screen.findByRole('option',{name:'FL Trades'});
  fireEvent.click(screen.getByRole('button',{name:'Export CSV'}));await screen.findByText('unknown export column');
 });
+test('export requests city immediately after address regardless of selection order', async () => {
+ const calls = fakeApi({...sessionRoutes, 'GET /api/v1/buy-boxes': list,
+  'POST /api/v1/exports': () => apiError(400, 'invalid_request', 'Invalid export'),
+ });
+ renderApp('/exports?buy_box=' + id);
+ await screen.findByRole('option', {name: 'FL Trades'});
+ fireEvent.click(screen.getByLabelText('city'));
+ fireEvent.click(screen.getByLabelText('zip'));
+ fireEvent.click(screen.getByLabelText('address'));
+ fireEvent.click(screen.getByRole('button', {name: 'Export CSV'}));
+ await screen.findByText('Invalid export');
+ const request = calls.find(call => call.method === 'POST')!;
+ expect(await request.json()).toMatchObject({columns: ['legal_name', 'state', 'naics', 'zip', 'address', 'city']});
+});
 test('export retries a 502 with the same key and clears the key on a 400', async () => {
  const responses = [apiError(502, 'core_unavailable', 'Core unavailable'),
   apiError(400, 'invalid_request', 'Invalid export'), apiError(400, 'invalid_request', 'Still invalid')];

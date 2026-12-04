@@ -114,6 +114,37 @@ func TestExportAllowsForFund(t *testing.T) {
 		t.Fatalf("row/result: %v %+v", rows[1], result)
 	}
 }
+
+func TestExportCity(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		policy   quality.ExportPolicy
+		city     string
+		redacted []string
+	}{
+		{"cited", quality.Allow, "Tampa", []string{}},
+		{"redacted", quality.FundOnly, Redacted, []string{"city"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := seed(t, ledger.Solo)
+			f.req.Columns = []string{"address", "city"}
+			citation(t, f, "address", json.RawMessage(`"1 Main St"`), quality.VerifiedFiling, quality.Allow, exportTime)
+			citation(t, f, "city", json.RawMessage(`"Tampa"`), quality.VerifiedFiling, tc.policy, exportTime)
+			result, rows, _ := runExport(t, f)
+			wantHeader := []string{"address", "address__data_quality_status", "address__source",
+				"city", "city__data_quality_status", "city__source"}
+			wantRow := []string{"1 Main St", "verified_filing", "vendor:ref@2026-11-20T12:00:00Z",
+				tc.city, "verified_filing", "vendor:ref@2026-11-20T12:00:00Z"}
+			if !reflect.DeepEqual(rows[0][4:], wantHeader) || !reflect.DeepEqual(rows[1][4:], wantRow) {
+				t.Fatalf("CSV = %v", rows)
+			}
+			if !reflect.DeepEqual(result.RedactedFields, tc.redacted) {
+				t.Fatalf("redactions = %v, want %v", result.RedactedFields, tc.redacted)
+			}
+		})
+	}
+}
+
 func TestExportDisplayOnlyAlwaysRedacted(t *testing.T) {
 	f := seed(t, ledger.Fund)
 	execSQL(t, f.pool, `UPDATE field_citations SET export_policy='display_only'`)
