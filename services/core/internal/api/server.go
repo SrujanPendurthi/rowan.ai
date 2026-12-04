@@ -100,6 +100,7 @@ func New(deps Deps) http.Handler {
 	route("GET /v1/buy-boxes/{id}/evaluations", false, (*server).listEvaluations)
 	route("POST /v1/discovery/search", false, (*server).discoverySearch)
 	route("POST /v1/discovery/candidates", false, (*server).discoveryCandidates)
+	route("GET /v1/discovery/license-types", false, (*server).discoveryLicenseTypes)
 	route("POST /v1/enrichment/quote", false, (*server).enrichQuote)
 	route("POST /v1/enrichment/run", true, (*server).enrichRun)
 	route("GET /v1/companies/{id}", false, (*server).getCompany)

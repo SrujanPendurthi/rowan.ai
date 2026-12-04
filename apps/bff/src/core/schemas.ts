@@ -93,6 +93,11 @@ export const RegistrySearchPageSchema = z.object({
 export type RegistrySearchPage = z.infer<typeof RegistrySearchPageSchema>;
 export type RegistryCandidate = z.infer<typeof registryCandidate>;
 
+export const RegistryLicenseTypesSchema = z.object({
+  license_types: z.array(z.object({license_type: z.string().min(1), count: count.positive()})),
+});
+export type RegistryLicenseTypes = z.infer<typeof RegistryLicenseTypesSchema>;
+
 export const QuoteSchema = z.object({
   candidate_count: count,
   already_enriched: count,

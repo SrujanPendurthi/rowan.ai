@@ -7,6 +7,14 @@ import (
 	"rowan.ai/rowan/services/core/internal/registry"
 )
 
+func (s *server) discoveryLicenseTypes(c *call) (response, error) {
+	counts, err := registry.ListLicenseTypes(c.ctx(), s.Pool)
+	if err != nil {
+		return response{}, err
+	}
+	return jsonResponse(http.StatusOK, map[string]any{"license_types": counts}), nil
+}
+
 func (s *server) discoveryCandidates(c *call) (response, error) {
 	var in struct {
 		BuyBoxID     string   `json:"buy_box_id"`

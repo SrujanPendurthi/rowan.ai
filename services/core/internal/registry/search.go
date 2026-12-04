@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -32,6 +33,7 @@ var (
 	ErrInvalidSearch        = errors.New("invalid registry search")
 	ErrSearchBuyBoxNotFound = errors.New("registry search buy box not found")
 	ErrSearchTimeout        = errors.New("registry search timed out")
+	cityStateSuffix         = regexp.MustCompile(`,[[:space:]\p{Zs}]*[A-Za-z]{2}$`)
 )
 
 type SearchParams struct {
@@ -50,6 +52,27 @@ type SearchPage struct {
 	Unverified []string          `json:"unverified"`
 	Candidates []SearchCandidate `json:"candidates"`
 	NextCursor *string           `json:"next_cursor"`
+}
+
+type LicenseTypeCount struct {
+	LicenseType string `json:"license_type"`
+	Count       int64  `json:"count"`
+}
+
+func ListLicenseTypes(ctx context.Context, pool *pgxpool.Pool) ([]LicenseTypeCount, error) {
+	ctx, cancel := context.WithTimeout(ctx, searchTimeout)
+	defer cancel()
+
+	rows, err := pool.Query(ctx, `SELECT license_type, count(*) FROM registry_entities
+		WHERE license_type ~ '[^[:space:]]' GROUP BY license_type ORDER BY license_type`)
+	if err != nil {
+		return nil, fmt.Errorf("query registry license types: %w", err)
+	}
+	counts, err := pgx.AppendRows([]LicenseTypeCount{}, rows, pgx.RowToStructByPos[LicenseTypeCount])
+	if err != nil {
+		return nil, fmt.Errorf("read registry license types: %w", err)
+	}
+	return counts, nil
 }
 
 // SearchCandidate and SearchCriterion allowlist the public response fields.
@@ -115,7 +138,7 @@ func (p *SearchParams) normalize() error {
 	}
 	slices.Sort(p.LicenseTypes)
 	p.LicenseTypes = slices.Compact(p.LicenseTypes)
-	p.City = strings.TrimSpace(p.City)
+	p.City = strings.TrimSpace(cityStateSuffix.ReplaceAllString(strings.TrimSpace(p.City), ""))
 	if p.Limit == 0 {
 		p.Limit = 50
 	}

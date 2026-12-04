@@ -10,6 +10,14 @@ function uuid(n: number) {
 const id = uuid(700);
 const detailPath = '/buy-boxes/' + id;
 const discovery = 'POST /api/v1/discovery/candidates';
+const licenseTypesRoute = 'GET /api/v1/discovery/license-types';
+const discoverySessionRoutes = {
+  ...sessionRoutes,
+  [licenseTypesRoute]: () => json({license_types: [
+    {license_type: '0601', count: 2},
+    {license_type: '0801', count: 1},
+  ]}),
+};
 const quoteRoute = 'POST /api/v1/enrichment/quote';
 const runRoute = 'POST /api/v1/enrichment/run';
 const busy = () => apiError(409, 'enrichment_busy', 'another enrichment run is active in this workspace');
@@ -45,7 +53,7 @@ function page(candidates: RegistryCandidate[], next_cursor: string | null = null
 test('Buy-Box links to registry discovery before CSV and renders the registry evidence', async () => {
   const timestamp = '2026-11-30T00:00:00Z';
   fakeApi({
-    ...sessionRoutes,
+    ...discoverySessionRoutes,
     ['GET /api/v1' + detailPath]: () => json({
       id, name: 'Florida Buy-Box', criteria: {states_in: ['FL']}, thesis_notes: '',
       created_at: timestamp, updated_at: timestamp,
@@ -85,7 +93,7 @@ test('load more preserves selection and sends registry identities and verbatim f
   const run = deferredResponse();
   const canonicalIds = [uuid(703), uuid(704)];
   const calls = fakeApi({
-    ...sessionRoutes, [discovery]: () => searches.shift()!,
+    ...discoverySessionRoutes, [discovery]: () => searches.shift()!,
     [quoteRoute]: () => quotes.shift()!,
     [runRoute]: () => run.response,
     'POST /api/v1/companies/names': () => json({names: {[canonicalIds[0]!]: 'Acme HVAC LLC', [canonicalIds[1]!]: 'Miami HVAC LLC'}}),
@@ -103,7 +111,7 @@ test('load more preserves selection and sends registry identities and verbatim f
   fireEvent.click(screen.getByRole('button', {name: 'Get quote'}));
   fireEvent.click(await screen.findByRole('button', {name: 'Run enrichment'}));
   const filters = within(screen.getByRole('group', {name: 'Registry filters'}));
-  for (const control of ['SAM.gov', 'City', 'License codes (comma-separated)', 'Post-sale proxies only']) {
+  for (const control of ['SAM.gov', 'City', 'License types', 'Post-sale proxies only']) {
     expect(filters.getByLabelText(control)).toBeDisabled();
   }
   expect(filters.getByRole('button', {name: 'Search registry'})).toBeDisabled();
@@ -141,7 +149,7 @@ test('load more preserves selection and sends registry identities and verbatim f
 
 test('selection stops at 500 and a deselection makes room for another company', async () => {
   const calls = fakeApi({
-    ...sessionRoutes,
+    ...discoverySessionRoutes,
     [discovery]: async req => {
       const {cursor} = await req.json() as {cursor?: string};
       const start = Number(cursor ?? '1');
@@ -174,11 +182,34 @@ test('selection stops at 500 and a deselection makes room for another company', 
   expect(candidates.map(row => row.ref)).toEqual(Array.from({length: 500}, (_, offset) => uuid(offset + 2)));
 }, 15000);
 
+test('the license picker loads codes and counts and submits the selected codes', async () => {
+  const licenses = deferredResponse();
+  const calls = fakeApi({
+    ...discoverySessionRoutes,
+    [licenseTypesRoute]: () => licenses.response,
+    [discovery]: () => page([company(1)]),
+  });
+  renderApp(detailPath + '/discover');
+  const picker = await screen.findByRole<HTMLSelectElement>('listbox', {name: 'License types'});
+  expect(picker).toBeDisabled();
+  licenses.resolve(discoverySessionRoutes[licenseTypesRoute]());
+  const first = await within(picker).findByRole<HTMLOptionElement>('option', {name: '0601 (2)'});
+  const second = within(picker).getByRole<HTMLOptionElement>('option', {name: '0801 (1)'});
+  expect(picker).toBeEnabled();
+  expect(picker.selectedOptions).toHaveLength(0);
+  first.selected = true;
+  second.selected = true;
+  fireEvent.change(picker);
+  await act(async () => { fireEvent.click(screen.getByRole('button', {name: 'Search registry'})); });
+  const searches = calls.filter(req => req.url.endsWith('/discovery/candidates'));
+  expect(await searches[1]!.json()).toMatchObject({license_types: ['0601', '0801']});
+});
+
 test.each([false, true])('new search ignores obsolete load-more with ignoreAbort=%s', async ignoreAbort => {
   const old = deferredResponse();
   const current = deferredResponse();
   const responses = [page([company(1)], 'more'), old.response, current.response];
-  const calls = fakeApi({...sessionRoutes, [discovery]: () => responses.shift()!}, {ignoreAbort});
+  const calls = fakeApi({...discoverySessionRoutes, [discovery]: () => responses.shift()!}, {ignoreAbort});
   renderApp(detailPath + '/discover');
   const row = await screen.findByRole('checkbox', {name: 'Select Company 1 from Florida DBPR (TAMPA, license 0601)'});
   fireEvent.click(row);
@@ -186,7 +217,6 @@ test.each([false, true])('new search ignores obsolete load-more with ignoreAbort
 
   fireEvent.click(screen.getByLabelText('Florida Sunbiz'));
   fireEvent.change(screen.getByLabelText('City'), {target: {value: ' Miami '}});
-  fireEvent.change(screen.getByLabelText('License codes (comma-separated)'), {target: {value: '0601, 0602'}});
   fireEvent.click(screen.getByLabelText('Post-sale proxies only'));
   expect(row).toBeChecked();
   const search = screen.getByRole('button', {name: 'Search registry'});
@@ -203,7 +233,7 @@ test.each([false, true])('new search ignores obsolete load-more with ignoreAbort
   expect(searches[1]!.signal.aborted).toBe(true);
   expect(await searches[2]!.json()).toEqual({
     buy_box_id: id, sources: ['sam', 'fl_dbpr', 'fl_sunbiz'], city: 'Miami',
-    license_types: ['0601', '0602'], proxy_only: true,
+    license_types: [], proxy_only: true,
   });
   await act(async () => { old.resolve(page([company(2)])); });
   expect(screen.queryByRole('alert')).not.toBeInTheDocument();
@@ -215,7 +245,7 @@ test('failed initial search clears loading and failed load more keeps rows and s
   const initial = deferredResponse();
   const more = deferredResponse();
   const responses = [initial.response, page([company(1)], 'next'), more.response];
-  fakeApi({...sessionRoutes, [discovery]: () => responses.shift()!});
+  fakeApi({...discoverySessionRoutes, [discovery]: () => responses.shift()!});
   renderApp(detailPath + '/discover');
 
   await screen.findByText('Loading registry companies…');
@@ -243,7 +273,7 @@ test('failed initial search clears loading and failed load more keeps rows and s
 test('reselecting companies in reverse order reuses the unknown run key and body', async () => {
   const runs = [apiError(502, 'core_unavailable', 'Core unavailable'), json(result)];
   const calls = fakeApi({
-    ...sessionRoutes, [discovery]: () => page([company(1), company(2)]),
+    ...discoverySessionRoutes, [discovery]: () => page([company(1), company(2)]),
     [quoteRoute]: () => json(quote), [runRoute]: () => runs.shift()!,
   });
   renderApp(detailPath + '/discover');
@@ -272,7 +302,7 @@ test.each([false, true])('busy keeps the selection and key with prior uncertaint
   const responses = [busy(), json(result)];
   if (unknown) responses.unshift(apiError(502, 'core_unavailable', 'Core unavailable'));
   const calls = fakeApi({
-    ...sessionRoutes, [discovery]: () => page([company(1)]),
+    ...discoverySessionRoutes, [discovery]: () => page([company(1)]),
     [quoteRoute]: () => json({...quote, shortfall, credits_available: shortfall ? 0 : 100}),
     [runRoute]: () => responses.shift()!,
   });

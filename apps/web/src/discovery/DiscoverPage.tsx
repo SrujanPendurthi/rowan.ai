@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router';
-import { RegistrySearchPageSchema, type RegistrySearchPage } from '../../../bff/src/core/schemas.ts';
+import {
+  RegistryLicenseTypesSchema, RegistrySearchPageSchema, type RegistryLicenseTypes, type RegistrySearchPage,
+} from '../../../bff/src/core/schemas.ts';
 import { api } from '../api/client.ts';
 import { QuoteRun } from '../enrich/QuoteRun.tsx';
 import { QualityBadge } from '../ui/Badges.tsx';
@@ -15,6 +17,7 @@ type Source = typeof sources[number]['id'];
 type Filters = {sources: Source[]; city: string; license_types: string[]; proxy_only: boolean};
 const defaultFilters: Filters = {sources: ['sam', 'fl_dbpr'], city: '', license_types: [], proxy_only: false};
 const maxSelected = 500;
+const maxLicenseTypes = 50;
 
 const criterionLabels: Record<string, string> = {
   states_in: 'Allowed states',
@@ -40,7 +43,9 @@ function RegistryDiscovery({id}: {id: string}) {
   const [filters, setFilters] = useState(defaultFilters);
   const [draftSources, setDraftSources] = useState(defaultFilters.sources);
   const [city, setCity] = useState('');
-  const [licenseCodes, setLicenseCodes] = useState('');
+  const [licenseTypes, setLicenseTypes] = useState<RegistryLicenseTypes['license_types']>();
+  const [selectedLicenses, setSelectedLicenses] = useState<string[]>([]);
+  const [licenseError, setLicenseError] = useState(false);
   const [proxyOnly, setProxyOnly] = useState(false);
   const [page, setPage] = useState<RegistrySearchPage>();
   const [selected, setSelected] = useState(() => new Set<string>());
@@ -81,9 +86,22 @@ function RegistryDiscovery({id}: {id: string}) {
     return () => currentRequest.current?.abort();
   }, [search]);
 
+  useEffect(() => {
+    const controller = new AbortController();
+    void api('/v1/discovery/license-types', RegistryLicenseTypesSchema, {signal: controller.signal})
+      .then(({license_types}) => {
+        if (!controller.signal.aborted) setLicenseTypes(license_types);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setLicenseError(true);
+      });
+    return () => controller.abort();
+  }, []);
+
   const candidates = page?.candidates ?? [];
   const atLimit = selected.size >= maxSelected;
   const unselected = candidates.filter(row => !selected.has(row.registry_id));
+  const tooManyLicenses = selectedLicenses.length > maxLicenseTypes;
 
   function changeSelection(ids: string[], checked: boolean, resetQuote: () => void) {
     setSelected(previous => {
@@ -112,11 +130,11 @@ function RegistryDiscovery({id}: {id: string}) {
       {({busy, resetQuote}) => <>
         <form onSubmit={event => {
           event.preventDefault();
-          if (busy || !draftSources.length) return;
+          if (busy || !draftSources.length || tooManyLicenses) return;
           const next = {
             sources: draftSources,
             city: city.trim(),
-            license_types: licenseCodes.split(',').map(code => code.trim()).filter(Boolean),
+            license_types: selectedLicenses,
             proxy_only: proxyOnly,
           };
           setFilters(next);
@@ -137,11 +155,21 @@ function RegistryDiscovery({id}: {id: string}) {
               </label>)}
             </fieldset>
             <label>City<input value={city} maxLength={100} onChange={event => setCity(event.target.value)}/></label>
-            <label>License codes (comma-separated)<input value={licenseCodes} onChange={event => setLicenseCodes(event.target.value)}/></label>
+            <label>License types<select multiple value={selectedLicenses} disabled={!licenseTypes?.length}
+              onChange={event => setSelectedLicenses(Array.from(event.currentTarget.selectedOptions, option => option.value))}>
+              {licenseTypes?.map(({license_type, count}) => <option key={license_type} value={license_type}>
+                {license_type} ({count})
+              </option>)}
+            </select></label>
+            {selectedLicenses.length > 0 && <p>Only Florida DBPR records have license types, so other sources are hidden.</p>}
+            {licenseError && <p role="alert">Could not load registry license types.</p>}
+            {!licenseError && !licenseTypes && <p role="status">Loading license types…</p>}
+            {licenseTypes?.length === 0 && <p>No registry license types available.</p>}
+            {tooManyLicenses && <p role="alert">Select up to {maxLicenseTypes} license types.</p>}
             <label><input type="checkbox" checked={proxyOnly} onChange={event => setProxyOnly(event.target.checked)}/>{' '}Post-sale proxies only</label>
             <p id="discovery-filter-help">Starting a new search clears your selection.</p>
             {!draftSources.length && <p>Select at least one source.</p>}
-            <button type="submit" disabled={!draftSources.length} aria-describedby="discovery-filter-help">Search registry</button>
+            <button type="submit" disabled={!draftSources.length || tooManyLicenses} aria-describedby="discovery-filter-help">Search registry</button>
           </fieldset>
         </form>
         <ErrorPanel error={error}/>

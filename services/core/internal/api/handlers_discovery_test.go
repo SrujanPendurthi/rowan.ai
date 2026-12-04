@@ -22,6 +22,7 @@ import (
 )
 
 const candidatesPath = "/v1/discovery/candidates"
+const licenseTypesPath = "/v1/discovery/license-types"
 
 func discoveryEntity(source, name, state, city, naics, license string) registry.Entity {
 	return registry.Entity{
@@ -84,6 +85,31 @@ func discoveryPage(t *testing.T, e *env, token string, request cand) registry.Se
 		t.Fatal(err)
 	}
 	return page
+}
+
+func TestDiscoveryLicenseTypes(t *testing.T) {
+	e := newEnv(t)
+	_, token := e.key(e.workspace(ledger.Solo), 1000, 100)
+	wantStatus(t, e.do("GET", licenseTypesPath, "", "", nil), 401)
+
+	read := func() string {
+		rec := e.do("GET", licenseTypesPath, token, "", nil)
+		wantStatus(t, rec, 200)
+		return strings.TrimSpace(rec.Body.String())
+	}
+	if got := read(); got != `{"license_types":[]}` {
+		t.Fatalf("empty license types: %s", got)
+	}
+	loadDiscoveryEntities(t, e,
+		discoveryEntity("fl_dbpr", "First", "FL", "TAMPA", "", "0601"),
+		discoveryEntity("fl_dbpr", "Second", "FL", "TAMPA", "", "0601"),
+		discoveryEntity("fl_dbpr", "Third", "FL", "ORLANDO", "", "0801"),
+		discoveryEntity("fl_dbpr", "Blank", "FL", "TAMPA", "", " \t "),
+		discoveryEntity("sam", "Unlicensed", "FL", "TAMPA", "238220", ""),
+	)
+	if got := read(); got != `{"license_types":[{"license_type":"0601","count":2},{"license_type":"0801","count":1}]}` {
+		t.Fatalf("license types: %s", got)
+	}
 }
 
 func TestDiscoveryCandidatesApplyOnlyCitedFilters(t *testing.T) {
@@ -153,10 +179,18 @@ func TestDiscoveryCandidatesApplyOnlyCitedFilters(t *testing.T) {
 		!slices.Equal(dbpr.Unverified, page.Unverified) {
 		t.Fatalf("DBPR-only search must retain rows without NAICS: %+v", dbpr)
 	}
-	filtered := discoveryPage(t, e, token, cand{"buy_box_id": box, "city": " tampa ", "license_types": []string{"0601"}})
+	filtered := discoveryPage(t, e, token, cand{"buy_box_id": box, "city": " Tampa, FL ", "license_types": []string{"0601"}})
 	if len(filtered.Candidates) != 1 || filtered.Candidates[0].SourceSystem != "fl_dbpr" ||
 		filtered.Candidates[0].City != "TAMPA" || filtered.Candidates[0].LicenseType != "0601" {
 		t.Fatalf("city and license filter: %+v", filtered)
+	}
+	cityFirst := discoveryPage(t, e, token, cand{"buy_box_id": box, "city": " Tampa , fl ", "limit": 1})
+	if cityFirst.NextCursor == nil {
+		t.Fatal("expected another Tampa page")
+	}
+	cityRest := discoveryPage(t, e, token, cand{"buy_box_id": box, "city": "Tampa", "cursor": *cityFirst.NextCursor})
+	if len(cityRest.Candidates) != 2 || cityRest.NextCursor != nil {
+		t.Fatalf("city normalization changed cursor scope: %+v", cityRest)
 	}
 	sunbiz := discoveryPage(t, e, token, cand{"buy_box_id": box, "sources": []string{"fl_sunbiz"}})
 	if len(sunbiz.Candidates) != 1 || sunbiz.Candidates[0].City != "MIAMI" || sunbiz.Candidates[0].SourceSystem != "fl_sunbiz" {
