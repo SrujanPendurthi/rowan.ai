@@ -33,7 +33,7 @@ createdb -h localhost -p 54329 -O rowan rowan
 
 ### CI
 
-`.github/workflows/ci.yml` runs `make test` and the `apps/web` production build (`npm run build`) against PostgreSQL 17 on pushes and pull requests. It has not yet run on GitHub Actions because this branch needs a push.
+`.github/workflows/ci.yml` runs `make test` and the `apps/web` production build (`npm run build`) against PostgreSQL 17 on pushes and pull requests.
 
 ## Seed
 
@@ -105,11 +105,13 @@ curl -X POST localhost:8080/v1/enrichment/run -H "Authorization: Bearer $KEY" -H
 curl localhost:8080/v1/credits -H "Authorization: Bearer $KEY"
 ```
 
-One credit per billable lookup; zero-hit and failed lookups are refunded. Other routes: `/v1/buy-boxes`, `/v1/discovery/candidates`, `/v1/discovery/search`, `/v1/companies/{id}`, `/v1/companies/names`, `/v1/companies/{id}/split`, `/v1/review-queue`, `/v1/exports`.
+Quote (`POST /v1/enrichment/quote`) and reservation (`POST /v1/enrichment/run`) are a maximum of one credit per uncached distinct lookup. A canonical company is charged once per cache window (30 days by default in `services/core/cmd/core/main.go`), even if it is found in several sources. Paid coverage is stored per source record in `enrichment_charges` (migration `0016`) and checked across each returned company's active `entity_merge_links`: coverage follows the paid source record through review merges and splits, and free or cached lookups never extend it. Unused credits—including zero-hit, failed, unprocessed, and already-covered company lookups—are refunded on settlement.
+
+Other routes: `/v1/buy-boxes`, `/v1/discovery/candidates`, `/v1/discovery/license-types`, `/v1/discovery/search`, `/v1/companies/{id}`, `/v1/companies/names`, `/v1/companies/{id}/split`, `/v1/review-queue`, `/v1/exports`.
 
 ### Registry discovery
 
-`POST /v1/discovery/candidates` searches the loaded registries against a Buy-Box. It costs 0 credits. Results show name, city, state, license code, source, quality status, criterion statuses and a post-sale proxy flag. Principals, agents, addresses, filing numbers and citations come after enrichment.
+`POST /v1/discovery/candidates` searches the loaded registries against a Buy-Box. It costs 0 credits. Results show name, city, state, license code, source, `individual_licensee`, quality status, criterion statuses and a post-sale proxy flag. Principals, agents, addresses, filing numbers and citations come after enrichment.
 
 | Request field | Default | Notes |
 |---|---|---|
@@ -123,6 +125,8 @@ One credit per billable lookup; zero-hit and failed lookups are refunded. Other 
 
 `filtered_by` lists criteria that excluded verified mismatches. `unverified` lists criteria the registries could not answer; they never exclude a company. `proxy_flag` is `own_record`, `name_match` or `none`; `name_match` is a same-name, same-state record. Neither is a confirmed sale. A search over 5 seconds returns `503 search_timeout`.
 
+`individual_licensee` is returned on `POST /v1/discovery/candidates`, `GET /v1/buy-boxes/{id}/evaluations`, and `POST /v1/discovery/search`. A `fl_dbpr` record is tagged `true` when `DBA` is empty, `LegalName` equals `Principal` (set from `licensee_name` when DBPR has no DBA), and `LegalName` has no recognized legal suffix (`inc`, `incorporated`, `llc` / `l l c`, `corp`, `corporation`, `co`, `company`, `ltd`, `limited`, `lp`, `llp`, `pllc`). Because any DBPR record without a DBA or recognized suffix matches this rule, a business without a DBA or recognized suffix can be tagged. On canonical companies (`GET /v1/buy-boxes/{id}/evaluations` and `POST /v1/discovery/search`), `individual_licensee` is `true` only when the company has active source records and every active source record satisfies this rule.
+
 ```sh
 curl -X POST localhost:8080/v1/discovery/candidates -H "Authorization: Bearer $KEY" \
   -d '{"buy_box_id":"'$BOX'","city":"Tampa"}'
@@ -134,10 +138,11 @@ curl -X POST localhost:8080/v1/enrichment/run -H "Authorization: Bearer $KEY" -H
 
 Only one enrichment run per workspace executes at a time. A second run gets `409 enrichment_busy` and charges nothing; retry it with the same key and body.
 
-### Companies and review
+### Companies, review, and exports
 
 - `POST /v1/companies/names`: accepts `{"ids":[...]}` with 1–500 company UUIDs, scoped to the caller's workspace. Returns `{"names":{...}}` with `display_name` redacted (`"[REDACTED]"`) according to tier `export_policy`; foreign or unknown IDs are omitted.
 - `GET /v1/review-queue`: each pending candidate includes `source_record` (the incoming record) and `target_records` (the target company's active source records), with fields redacted according to tier `export_policy`.
+- `POST /v1/exports`: writes a CSV with `canonical_company_id`, `display_name`, `fit`, and each requested column plus `<col>__data_quality_status` and `<col>__source`. CSV export no longer includes `overall_score`; rows stay ordered by `overall_score` descending (then `canonical_company_id` ascending), and the JSON API (`GET /v1/buy-boxes/{id}/evaluations`, `POST /v1/discovery/search`) still returns `overall_score`.
 
 ### Idempotency and limits
 
@@ -146,7 +151,7 @@ Only one enrichment run per workspace executes at a time. A second run gets `409
 - Operators can prune finished idempotency records with `rowanctl retention idempotency --older-than 168h --apply`. A pruned Buy-Box, export, split or review key can execute again. Run and reservation keys are never pruned.
 - Responses not stored under an idempotency key are: `402`, `403 spend_cap_exceeded`, `409 request_in_progress`, and `409 idempotency_key_reuse`; all other 4xx are stored. After fixing a stored 4xx (for example `400`), send a new key with the changed request.
 - `402` and `403 spend_cap_exceeded` are not stored, so the same key and body succeeds after a top-up or a raised cap, and is charged once.
-- A run takes at most 500 distinct candidate refs (`400 invalid_request` above that). Candidates sharing one identity are looked up and billed once.
+- A run takes at most 500 distinct candidate refs (`400 invalid_request` above that). Candidates sharing one identity are looked up once and charged at most once.
 - A run that stops early (timeout or provider rate-limit error) returns HTTP `200` once persisted, with `"status": "partial"` and an `"unprocessed"` count; credits for unprocessed candidates are refunded. The same key and body replay the stored response.
 - JSON responses apply the same tier `export_policy` gating as CSV exports: gated `field_value`, criterion `observed`, and `display_name` are `"[REDACTED]"`.
 
@@ -184,7 +189,7 @@ From the repository root, `make test` runs Go tests with `-race`, BFF type check
 
 ## Web
 
-The React app requires Node >=24. It uses the BFF on the same browser origin; Vite proxies `/api` during development. Review cards show the incoming record beside the target company's active records, enrichment results resolve and link company names via `POST /v1/companies/names`, and empty Buy-Box lead lists link to `Find companies`.
+The React app requires Node >=24. It uses the BFF on the same browser origin; Vite proxies `/api` during development. Review cards show the incoming record beside the target company's active records, enrichment results resolve and link company names via `POST /v1/companies/names`, Buy-Box lead lists link to `Find companies` and hide `overall_score`, and discovery and lead-list rows badge `individual_licensee` entries as `Individual licensee`.
 
 Start PostgreSQL and the core from the repository root:
 

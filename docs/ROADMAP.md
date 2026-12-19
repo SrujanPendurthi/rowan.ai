@@ -13,11 +13,11 @@ Items marked **(proposed)** are the author's calls and have not been confirmed b
 | 1 | Go core: ledger, resolver, evaluator, enrichment, export, agent API | `2026-11-20-rowan-core-v1.md` | Merged |
 | 4 | Connectors: SAM.gov, Florida Sunbiz, Florida DBPR | `2026-11-20-rowan-connectors-v1.md` | Merged |
 | 2 | BFF: accounts, sessions, API keys, proxy | `2026-11-21-rowan-bff-v1.md` | Merged |
-| 3 | Web app | `2026-11-21-rowan-web-v1.md` | Built and tested on `feat/web-v1`; browser click-through done 2026-12-04; merge approved 2026-12-18 and pending |
-| 6 | Registry discovery and enrichment overlap guard | `2026-11-30-rowan-discovery-v1.md` | Built and tested on `feat/discovery-v1`; full-size load not tried |
-| 7 | Deployment and account recovery | `2026-11-30-rowan-ops-v1.md` (account-free part) | Built on `feat/ops-v1`; CI workflow written, not yet run; images and backup scripts not run; hosting and email wait on decisions |
-| Pilot | Real Florida data with real users | None | Not started |
-| 5 | Stripe billing | `2026-11-30-rowan-billing-v1.md` | Built on separate unmerged branches (`feat/billing-v1`, `feat/billing-test-mode`), waiting on a Stripe test account |
+| 3 | Web app | `2026-11-21-rowan-web-v1.md` | Merged to `main` on 2026-12-18 (with click-through fixes); browser click-through done 2026-12-04 |
+| 6 | Registry discovery and enrichment overlap guard | `2026-11-30-rowan-discovery-v1.md` | Merged to `main` on 2026-12-18; full-size load search-speed test not yet done |
+| 7 | Deployment and account recovery | `2026-11-30-rowan-ops-v1.md` (account-free part) | Account-free ops part merged to `main` on 2026-12-18; backup restore test not yet done; account recovery and live deployment wait on decisions |
+| Pilot | Real Florida data with real users | None | Not started (pilot-prep fixes on `feat/pilot-prep-v1`; waiting on pilot users, lawyer, and Sunbiz files) |
+| 5 | Stripe billing | `2026-11-30-rowan-billing-v1.md` | Built on separate unmerged branches (`feat/billing-v1`, `feat/billing-test-mode`), not merged to `main`; waiting on Stripe account owner and exact prices |
 | 4b | More post-sale signals and commercial data | None | Not started |
 | 8 | Teams | None | Not started |
 | 9 | More states | None | Not started |
@@ -34,18 +34,20 @@ The pilot comes before billing (decided 2026-11-30): it tests whether the leads 
 
 ## Stages
 
-### Stage 1: Finish Plan 3
+### Stage 1: Finish Plan 3 (Finished 2026-12-18)
 
 Done when:
 
-- Hydrogen's review of the last fix commit leaves no blocker or important finding.
-- `make test` and the web production build pass.
-- Opus accepts the task diff and the user approves the merge. (Approved 2026-12-18, merge pending.)
+- Hydrogen's review of the last fix commit leaves no blocker or important finding. (Done.)
+- `make test` and the web production build pass. (Done.)
+- Opus accepts the task diff and the user approves the merge. (Approved and merged to `main` on 2026-12-18, with click-through fixes.)
 - Someone has clicked through the sourcing loop once in a real browser. Automated browser tests come in Plan 7. (Click-through done 2026-12-04.)
 
 ### Stage 2: Plan 6, registry discovery
 
-**Why first:** `POST /v1/discovery/search` returns only companies already enriched in the workspace (`services/core/internal/api/handlers_buybox.go`). The loaded registry is read only by the per-candidate lookup in `registry/provider.go`. Users must therefore bring their own candidate list as CSV. Finding companies from a Buy-Box is the product's core promise and PRD §3 step 2, and a pilot without it would test the wrong thing.
+Plan 6 merged to `main` on 2026-12-18; the end-to-end sourcing loop and concurrent-run overlap tests pass, while the search-speed test on a full-size Florida load is not yet done.
+
+**Why first:** Previously `POST /v1/discovery/search` returned only companies already enriched in the workspace (`services/core/internal/api/handlers_buybox.go`), while the loaded registry was read only by the per-candidate lookup in `registry/provider.go`—forcing users to bring their own candidate list as CSV. Finding companies from a Buy-Box is the product's core promise and PRD §3 step 2, and a pilot without it would test the wrong thing.
 
 Scope:
 
@@ -58,22 +60,24 @@ Scope:
 
 Done when:
 
-- From an empty workspace and no CSV, a user goes from Buy-Box to candidates to quote to enrichment to export.
-- Two concurrent runs that share candidates charge each shared lookup once, proven by a test.
-- Search against a full-size Florida load meets a response-time target set in the plan.
+- From an empty workspace and no CSV, a user goes from Buy-Box to candidates to quote to enrichment to export. (Implemented and tested.)
+- Two concurrent runs that share candidates charge each shared lookup once, proven by a test. (Implemented and tested.)
+- Search against a full-size Florida load meets a response-time target set in the plan. (Not yet tested.)
 
 ### Stage 3: Plan 7, deployment and account recovery
 
+The account-free ops part (production Compose, Dockerfiles, CI workflow, backup/restore scripts, and session, idempotency, and restricted-SAM reporting commands) merged to `main` on 2026-12-18. Live deployment, backup restore testing, automated browser tests, object storage, scheduled loads, restricted-SAM removal, and email-backed account recovery remain.
+
 Scope:
 
-- Hosting for core, BFF, web and PostgreSQL. Container builds.
+- Hosting for core, BFF, web and PostgreSQL on one small server running production Compose behind an HTTPS reverse proxy. Container builds.
 - CI that runs `make test` and the web build on every push.
 - Automated browser tests of the sourcing loop.
 - Secrets, TLS, backups with a tested restore, error reporting and uptime alerts.
 - Object storage for export artifacts and raw snapshots. Both use local disk today.
 - Scheduled registry loads: DBPR weekly, SAM.gov monthly. Sunbiz files are fetched by hand because the state blocks automation.
-- Email delivery, password reset and email verification.
-- Retention jobs: expired and revoked sessions, and SAM records the source no longer allows to be shown, including workspace copies.
+- Transactional email delivery, password reset and email verification.
+- Retention jobs: delete sessions 30 days after expiry (`rowanctl retention sessions`), and remove restricted SAM records from live workspaces promptly while letting backups age out (`rowanctl retention restricted-sam` only reports today; removal and past-export handling await lawyer confirmation).
 - Formatter for `apps/web` **(proposed)**.
 
 One instance of each service is enough for the pilot. The rate limiters and login limiter are per-process and must move to shared storage before a second instance.
@@ -81,7 +85,7 @@ One instance of each service is enough for the pilot. The rate limiters and logi
 Done when:
 
 - A new user can sign up, verify an email, reset a password and run the sourcing loop on the deployed site.
-- A restore from backup has been performed and checked.
+- A restore from backup has been performed and checked. (Not yet tested.)
 - A failing test blocks a merge.
 
 ### Stage 4: Florida pilot
@@ -94,7 +98,7 @@ Scope:
 - Pilot measurement commands exist (`rowanctl pilot merge-sample`, `rowanctl pilot name-recall`, and `TopUnmapped` from `rowanctl load sunbiz-events`).
 - One or two searchers or small firms use it on a real thesis. Credits are granted by hand with `rowanctl`.
 
-Done when these are measured and written down, with targets **(proposed)**:
+Done when these are measured and written down, with targets:
 
 | Measure | Target |
 |---|---|
@@ -150,17 +154,25 @@ PRD §7 holds on the deployed product with real data: the end-to-end sourcing lo
 
 From PRD §2: outbound email, SMS and call sequencing; CRM reply tracking; CIM and financial parsing; add-back audits; SBA and debt modeling; valuation and underwriting memos.
 
+## Decided
+
+- **2026-11-30:** Run the Florida pilot before building/merging Stripe billing (`Plan 5`).
+- **2026-12-18:** Deploy on one small server running production Compose (`compose.prod.yml`) behind an HTTPS reverse proxy.
+- **2026-12-18:** Use a transactional email service.
+- **2026-12-18:** Delete sessions 30 days after expiry.
+- **2026-12-18:** Remove restricted SAM records from live workspaces promptly and let backups age out, with a lawyer to confirm this and past exports.
+- **2026-12-18:** Accept the Stage 4 pilot targets.
+- **2026-12-18:** Charge one credit per company per cache window.
+- **2026-12-18:** Hide `overall_score` in the UI and CSV exports until it can be explained.
+- **2026-12-18:** Tag `fl_dbpr` records without a DBA or recognized business suffix as `individual_licensee`.
+
 ## Decisions needed
 
 | Decision | Needed by |
 |---|---|
 | Hosting provider and monthly budget | Stage 3 |
-| Email provider and sending domain | Stage 3 |
-| Reverse proxy in front of the BFF, so a trusted-proxy setting can give real client addresses to rate limits before email is turned on | Stage 3 |
-| Retention period for restricted SAM records and old sessions | Stage 3 |
-| How restricted SAM data is removed from workspaces, past exports and backups (`rowanctl retention restricted-sam` only reports today) | Stage 3 |
-| Pilot users, and pilot targets | Stage 4 |
+| Domain (`rowan.ai` is not owned) and email provider | Stage 3 |
+| Lawyer (terms of service, privacy policy, source-license review, and confirming restricted SAM retention and past exports) | Stage 4 |
+| Pilot users, and Florida Sunbiz files (manual SFTP) | Stage 4 |
 | Exact prices per tier, and Stripe account owner | Stage 5 |
-| Commercial vendor, and whether to buy Florida UCC data | Stage 6 |
-
-Terms of service, privacy policy and source-license review need a lawyer before outside users sign up in Stage 4.
+| Commercial data vendor, and whether to buy Florida UCC data | Stage 6 |
