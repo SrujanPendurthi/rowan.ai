@@ -408,6 +408,21 @@ func TestRunKeyReuseSameCountDifferentPayloadConflicts(t *testing.T) {
 	assertInvariants(t, pool, ws)
 }
 
+func TestRunWithoutLimiterSettlesCredits(t *testing.T) {
+	pool := testdb.New(t)
+	ws := seedWorkspace(t, pool, ledger.Solo)
+	fund(t, pool, ws, 10)
+	cs := cands(3)
+	svc := newService(pool, hitProvider(cs, []string{"c3"}, nil))
+	svc.Limiter = nil
+
+	res := mustRun(t, svc, ws, "k1", seedKey(t, pool, ws), cs)
+	if res.Hits != 2 || res.ZeroHits != 1 || res.Failed != 0 {
+		t.Fatalf("RunResult = %+v", res)
+	}
+	assertCharge(t, pool, ws, res, 2, 1)
+}
+
 // A limiter that cannot grant a second token within runTimeout stops the loop early.
 func TestRunLimiterStopSettlesPartial(t *testing.T) {
 	pool := testdb.New(t)

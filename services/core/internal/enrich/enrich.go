@@ -63,6 +63,7 @@ type Quote struct {
 type Service struct {
 	Pool     *pgxpool.Pool
 	Provider Provider
+	// Limiter is nil for unlimited lookups. Set it for outside services.
 	Limiter  *rate.Limiter
 	CacheTTL time.Duration
 	Now      func() time.Time

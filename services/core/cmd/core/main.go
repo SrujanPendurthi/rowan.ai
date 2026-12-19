@@ -13,8 +13,6 @@ import (
 	"syscall"
 	"time"
 
-	"golang.org/x/time/rate"
-
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"rowan.ai/rowan/services/core/internal/api"
@@ -72,9 +70,8 @@ func run(ctx context.Context) error {
 	if port == "" {
 		port = "8080"
 	}
+	// Both providers are local. Outside providers must set Limiter and share it across instances.
 	svc := &enrich.Service{Pool: pool, Provider: provider,
-		// ponytail: per-process provider limiter; share it (Redis/PG) if more than one instance runs.
-		Limiter:  rate.NewLimiter(5, 5),
 		CacheTTL: 30 * 24 * time.Hour, Now: time.Now}
 	srv := &http.Server{
 		Addr:              ":" + port,
