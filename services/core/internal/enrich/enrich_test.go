@@ -264,10 +264,10 @@ func TestCacheIsolatedPerWorkspace(t *testing.T) {
 	p := hitProvider(cs, nil, nil)
 	s := newService(pool, p)
 	first := mustRun(t, s, a, "k", "", cs)
-	assertCharge(t, pool, a, first, 1, 0, first.Companies)
-	if covered, err := s.recentChargedCompanies(t.Context(), b, testNow); err != nil || len(covered) != 0 {
-		t.Fatalf("workspace B had coverage before any runs: %v, %v", covered, err)
-	}
+	assertCharge(t, pool, a, first, 1, 0)
+	assertChargeRows(t, pool, a, map[string]time.Time{"c1": testNow})
+	assertChargeRows(t, pool, b, nil)
+
 	q, err := s.Quote(context.Background(), b, cs)
 	if err != nil || q.AlreadyEnriched != 0 || q.Billable != 1 {
 		t.Fatalf("Quote B = %+v, %v", q, err)
@@ -277,7 +277,8 @@ func TestCacheIsolatedPerWorkspace(t *testing.T) {
 	if p.Calls.Load() != calls+1 || res.Cached != 0 || res.Hits != 1 || res.CreditsCommitted != 1 {
 		t.Fatalf("RunResult B = %+v calls %d->%d", res, calls, p.Calls.Load())
 	}
-	assertCharge(t, pool, b, res, 1, 0, res.Companies)
+	assertCharge(t, pool, b, res, 1, 0)
+	assertChargeRows(t, pool, b, map[string]time.Time{"c1": testNow})
 	// Workspace A's cached row is still free for A.
 	if again := mustRun(t, s, a, "k2", "", cs); again.Cached != 1 || again.ReservationID != "" {
 		t.Fatalf("RunResult A again = %+v", again)
@@ -294,7 +295,8 @@ func TestCacheKeyedByIdentity(t *testing.T) {
 	p := hitProvider(cs, nil, nil)
 	s := newService(pool, p)
 	first := mustRun(t, s, ws, "k1", "", cs)
-	assertCharge(t, pool, ws, first, 1, 0, first.Companies)
+	assertCharge(t, pool, ws, first, 1, 0)
+	assertChargeRows(t, pool, ws, map[string]time.Time{"c1": testNow})
 	same := []Candidate{{Ref: "c1", LegalName: "  ZEPHYR plumbing, L.L.C. ", State: " tx "}}
 	if q, err := s.Quote(context.Background(), ws, same); err != nil || q.AlreadyEnriched != 1 {
 		t.Fatalf("normalized identity Quote = %+v, %v", q, err)
@@ -311,7 +313,8 @@ func TestCacheKeyedByIdentity(t *testing.T) {
 	if p.Calls.Load() != calls+1 || res.Cached != 0 || !reflect.DeepEqual(res.Companies, first.Companies) {
 		t.Fatalf("RunResult = %+v", res)
 	}
-	assertCharge(t, pool, ws, res, 0, 1, []string{})
+	assertCharge(t, pool, ws, res, 0, 1)
+	assertChargeRows(t, pool, ws, map[string]time.Time{"c1": testNow})
 }
 
 func TestRegistryIdentityAndRequestHash(t *testing.T) {
@@ -531,12 +534,14 @@ func TestRunStaleReservationReleasedMidRun(t *testing.T) {
 	if res.Hits != 2 || len(res.Companies) != 1 {
 		t.Fatalf("RunResult = %+v", res)
 	}
-	assertCharge(t, pool, ws, res, 0, 2, []string{})
+	assertCharge(t, pool, ws, res, 0, 2)
+	assertChargeRows(t, pool, ws, nil)
 	if n := scalar[int](t, pool, `SELECT count(*) FROM source_fetch_cache WHERE NOT zero_hit`); n != 2 {
 		t.Fatalf("hits not delivered: %d cache rows", n)
 	}
 	next := mustRun(t, s, ws, "next-source", "", cs[2:])
-	assertCharge(t, pool, ws, next, 1, 0, res.Companies)
+	assertCharge(t, pool, ws, next, 1, 0)
+	assertChargeRows(t, pool, ws, map[string]time.Time{"sunbiz": testNow})
 }
 
 func TestRunValidation(t *testing.T) {
@@ -641,7 +646,8 @@ func TestRunCommitsHitsRefundsZeroHits(t *testing.T) {
 	if !sort.StringsAreSorted(res.Companies) {
 		t.Fatalf("Companies unsorted: %v", res.Companies)
 	}
-	assertCharge(t, pool, ws, res, 2, 1, res.Companies)
+	assertCharge(t, pool, ws, res, 2, 1)
+	assertChargeRows(t, pool, ws, map[string]time.Time{"c1": testNow, "c2": testNow})
 	if got := scalar[int64](t, pool, `SELECT sum(balance_remaining) FROM credit_buckets WHERE workspace_id=$1`, ws); got != 8 {
 		t.Fatalf("balance = %d, want 8", got)
 	}
@@ -672,7 +678,8 @@ func TestRunRefundsFailures(t *testing.T) {
 	if n := scalar[int](t, pool, `SELECT count(*) FROM source_fetch_cache WHERE cache_key=$1`, cacheKey(ws, cs[1])); n != 0 {
 		t.Fatal("failed lookup wrote cache")
 	}
-	assertCharge(t, pool, ws, res, 2, 1, res.Companies)
+	assertCharge(t, pool, ws, res, 2, 1)
+	assertChargeRows(t, pool, ws, map[string]time.Time{"c1": testNow, "c3": testNow})
 }
 
 func TestRunAllFailedRefundsAll(t *testing.T) {
@@ -691,7 +698,8 @@ func TestRunAllFailedRefundsAll(t *testing.T) {
 	if st := scalar[string](t, pool, `SELECT status FROM credit_reservations WHERE id=$1`, res.ReservationID); st != "refunded" {
 		t.Fatalf("reservation status = %s", st)
 	}
-	assertCharge(t, pool, ws, res, 0, 2, []string{})
+	assertCharge(t, pool, ws, res, 0, 2)
+	assertChargeRows(t, pool, ws, nil)
 }
 
 // If recovery finalized the row while the run was live, finish returns the stored result.

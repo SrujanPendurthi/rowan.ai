@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"sort"
 	"time"
 
@@ -83,13 +85,10 @@ type RunResult struct {
 	CreditsCommitted int64    `json:"credits_committed"`
 	CreditsRefunded  int64    `json:"credits_refunded"`
 	Companies        []string `json:"companies"`
-	// ChargedCompanies holds the canonical IDs returned by charged lookups.
-	ChargedCompanies []string `json:"charged_companies"`
 }
 
 func decodeRunResult(raw []byte) (RunResult, error) {
-	// Older results have no charge history.
-	res := RunResult{ChargedCompanies: []string{}}
+	var res RunResult
 	err := json.Unmarshal(raw, &res)
 	return res, err
 }
@@ -263,7 +262,7 @@ func (s *Service) releaseLease(ctx context.Context, workspaceID, runID string) {
 func (s *Service) recoverAbandoned(ctx context.Context, runID, reservationID string) (RunResult, error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleTimeout)
 	defer cancel()
-	res := RunResult{RunID: runID, ReservationID: reservationID, Companies: []string{}, ChargedCompanies: []string{}, Status: "failed"}
+	res := RunResult{RunID: runID, ReservationID: reservationID, Companies: []string{}, Status: "failed"}
 	if reservationID != "" {
 		_, err := ledger.Settle(ctx, s.Pool, reservationID, 0, s.now())
 		if err != nil && !errors.Is(err, ledger.ErrIdempotencyConflict) {
@@ -386,7 +385,7 @@ func (s *Service) execute(ctx context.Context, lookupDeadline time.Time, workspa
 		return RunResult{}, errors.Join(err, s.dropRun(ctx, runID))
 	}
 	var billable, hitCached []group
-	res := RunResult{RunID: runID, Companies: []string{}, ChargedCompanies: []string{}}
+	res := RunResult{RunID: runID, Companies: []string{}}
 	for _, g := range groups {
 		row, ok := cached[g.key]
 		switch {
@@ -398,13 +397,7 @@ func (s *Service) execute(ctx context.Context, lookupDeadline time.Time, workspa
 			hitCached = append(hitCached, g)
 		}
 	}
-	// Only charges cover a company; counting free cached hits would let refreshes chain for free.
-	covered := map[string]struct{}{}
 	if len(billable) > 0 {
-		covered, err = s.recentChargedCompanies(ctx, workspaceID, now)
-		if err != nil {
-			return RunResult{}, errors.Join(err, s.dropRun(ctx, runID))
-		}
 		r, err := ledger.Reserve(ctx, s.Pool, ledger.ReserveRequest{WorkspaceID: workspaceID, APIKeyID: apiKeyID,
 			IdempotencyKey: idemKey, Amount: int64(len(billable))}, now)
 		if err == nil && r.Status != "reserved" {
@@ -423,9 +416,9 @@ func (s *Service) execute(ctx context.Context, lookupDeadline time.Time, workspa
 		}
 	}
 	companies := map[string]struct{}{}
-	add := func(ids []string) {
-		for _, id := range ids {
-			companies[id] = struct{}{}
+	add := func(results []resolver.ResolveResult) {
+		for _, result := range results {
+			companies[result.CanonicalID] = struct{}{}
 		}
 	}
 	var runErr error
@@ -436,16 +429,17 @@ func (s *Service) execute(ctx context.Context, lookupDeadline time.Time, workspa
 		if runErr = ctx.Err(); runErr != nil {
 			break
 		}
-		ids, err := s.resolveCached(ctx, workspaceID, cached[g.key].payload, now)
+		results, err := s.resolveCached(ctx, workspaceID, cached[g.key].payload, now)
 		if err != nil {
 			res.Failed += g.n
 			continue
 		}
-		add(ids)
+		add(results)
 		res.Cached += g.n
 		cachedHits++
 	}
-	charged := map[string]struct{}{}
+	// Pending charges cover each record's current company until settlement.
+	chargedRecords := map[string]struct{}{}
 	storeBudget := s.storeTimeout
 	if storeBudget == 0 {
 		storeBudget = storeLookupTimeout
@@ -479,7 +473,7 @@ func (s *Service) execute(ctx context.Context, lookupDeadline time.Time, workspa
 			storeDeadline = perLookup
 		}
 		storeCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), storeDeadline)
-		ids, err := s.storeLookup(storeCtx, workspaceID, g.key, recs, s.now())
+		results, charge, err := s.storeLookup(storeCtx, workspaceID, g.key, recs, slices.Collect(maps.Keys(chargedRecords)), s.now())
 		cancel()
 		switch {
 		case err != nil:
@@ -489,18 +483,11 @@ func (s *Service) execute(ctx context.Context, lookupDeadline time.Time, workspa
 			res.ZeroHits += g.n
 		default:
 			res.Hits += g.n
-			add(ids)
-			uncovered := false
-			for _, id := range ids {
-				if _, ok := covered[id]; !ok {
-					uncovered = true
-				}
-				covered[id] = struct{}{}
-			}
-			if uncovered {
+			add(results)
+			if charge {
 				used++
-				for _, id := range ids {
-					charged[id] = struct{}{}
+				for _, result := range results {
+					chargedRecords[result.SourceRecordID] = struct{}{}
 				}
 			}
 		}
@@ -508,11 +495,7 @@ func (s *Service) execute(ctx context.Context, lookupDeadline time.Time, workspa
 	for id := range companies {
 		res.Companies = append(res.Companies, id)
 	}
-	for id := range charged {
-		res.ChargedCompanies = append(res.ChargedCompanies, id)
-	}
 	sort.Strings(res.Companies)
-	sort.Strings(res.ChargedCompanies)
 	res.Unprocessed = len(cs) - (res.Hits + res.ZeroHits + res.Failed + res.Cached)
 	res.Status = "completed"
 	switch {
@@ -521,32 +504,39 @@ func (s *Service) execute(ctx context.Context, lookupDeadline time.Time, workspa
 	case len(billable) > 0 && lookupFailed == len(billable) && cachedHits == 0:
 		res.Status = "failed"
 	}
-	return s.finish(ctx, workspaceID, res, used, int64(len(billable)))
+	return s.finish(ctx, workspaceID, res, used, int64(len(billable)), slices.Collect(maps.Keys(chargedRecords)))
 }
 
-// recentChargedCompanies reads coverage from settled runs under the workspace lease.
-func (s *Service) recentChargedCompanies(ctx context.Context, workspaceID string, now time.Time) (map[string]struct{}, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT DISTINCT jsonb_array_elements_text(result->'charged_companies')
-		FROM enrichment_runs WHERE workspace_id=$1 AND finished_at > $2`, workspaceID, now.Add(-s.CacheTTL))
+// hasUncoveredCompany probes active links for the companies returned by one lookup.
+func hasUncoveredCompany(ctx context.Context, tx pgx.Tx, workspaceID string, companyIDs, pendingCharges []string, cutoff time.Time) (bool, error) {
+	var uncovered bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM unnest($2::uuid[]) AS company(id)
+		WHERE NOT EXISTS (
+			SELECT 1 FROM entity_merge_links l
+			LEFT JOIN enrichment_charges c ON c.workspace_id=$1 AND c.source_record_id=l.source_record_id AND c.charged_at>$3
+			WHERE l.canonical_company_id=company.id AND l.status='active'
+			AND (c.source_record_id IS NOT NULL OR l.source_record_id=ANY($4::uuid[]))
+		)
+	)`, workspaceID, companyIDs, cutoff, pendingCharges).Scan(&uncovered)
 	if err != nil {
-		return nil, fmt.Errorf("enrich: read charged companies: %w", err)
+		return false, fmt.Errorf("enrich: check charge coverage: %w", err)
 	}
-	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil {
-		return nil, fmt.Errorf("enrich: read charged companies: %w", err)
-	}
-	covered := make(map[string]struct{}, len(ids))
-	for _, id := range ids {
-		covered[id] = struct{}{}
-	}
-	return covered, nil
+	return uncovered, nil
 }
 
 // finish settles credits and writes charge history atomically with a fresh timeout.
-func (s *Service) finish(ctx context.Context, workspaceID string, res RunResult, used, billable int64) (RunResult, error) {
+func (s *Service) finish(ctx context.Context, workspaceID string, res RunResult, used, billable int64, chargedRecords []string) (RunResult, error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleTimeout)
 	defer cancel()
 	err := db.InTx(ctx, s.Pool, func(tx pgx.Tx) error {
+		if len(chargedRecords) > 0 {
+			// Charge inserts take source-record FK locks. Take the resolver's
+			// workspace lock first, before the run, lease, and ledger locks.
+			if err := resolver.LockWorkspace(ctx, tx, workspaceID); err != nil {
+				return err
+			}
+		}
 		var raw []byte
 		if err := tx.QueryRow(ctx, `SELECT result FROM enrichment_runs WHERE id=$1 FOR UPDATE`, res.RunID).Scan(&raw); err != nil {
 			return err
@@ -571,13 +561,21 @@ func (s *Service) finish(ctx context.Context, workspaceID string, res RunResult,
 
 		now := s.now()
 		if res.ReservationID != "" {
-			settled, err := ledger.SettleInTx(ctx, tx, res.ReservationID, used, now)
+			settled, changed, err := ledger.SettleInTx(ctx, tx, res.ReservationID, used, now)
 			switch {
 			case err == nil:
 				res.CreditsCommitted = settled.CommittedAmount
+				if changed && settled.CommittedAmount > 0 {
+					_, err := tx.Exec(ctx, `INSERT INTO enrichment_charges (workspace_id, source_record_id, charged_at)
+						SELECT $1, source_record_id, $3 FROM unnest($2::uuid[]) AS records(source_record_id)
+						ON CONFLICT (workspace_id, source_record_id) DO UPDATE SET charged_at=EXCLUDED.charged_at`,
+						workspaceID, chargedRecords, now)
+					if err != nil {
+						return fmt.Errorf("record charged sources: %w", err)
+					}
+				}
 			case errors.Is(err, ledger.ErrIdempotencyConflict):
 				// ReleaseStale already refunded the reservation: hits are delivered free.
-				res.ChargedCompanies = []string{}
 			default:
 				return err
 			}

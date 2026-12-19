@@ -5,7 +5,7 @@ import {EnrichPage} from '../src/enrich/EnrichPage.tsx';
 import {fakeApi,renderApp,json,apiError,sessionRoutes} from './fakeApi.ts';
 const id='00000000-0000-4000-8000-000000000010';
 const quote={candidate_count:2,already_enriched:0,billable:2,credits_required:2,credits_available:100,shortfall:0,overage_estimate_cents:0};
-const result={run_id:id,reservation_id:id,hits:1,zero_hits:0,failed:0,cached:0,unprocessed:1,status:'partial',credits_committed:1,credits_refunded:1,companies:[id],charged_companies:[id]};
+const result={run_id:id,reservation_id:id,hits:1,zero_hits:0,failed:0,cached:0,unprocessed:1,status:'partial',credits_committed:1,credits_refunded:1,companies:[id]};
 const csv = 'legal_name,state\nAcme,FL\nOther,GA';
 const otherCsv = 'legal_name,state\nNew,FL';
 async function getQuote(value = csv, button = 'Run enrichment'){

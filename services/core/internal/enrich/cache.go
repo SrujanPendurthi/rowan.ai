@@ -99,8 +99,8 @@ func upsertCache(ctx context.Context, tx pgx.Tx, provider, key string, payload [
 
 // resolveAll resolves records into workspaceID; the caller already holds resolver.LockWorkspace.
 // Cached payloads carry no workspace, so the target workspace always overrides the record's own.
-func resolveAll(ctx context.Context, tx pgx.Tx, workspaceID string, recs []resolver.SourceRecordInput, now time.Time) ([]string, error) {
-	ids := make([]string, 0, len(recs))
+func resolveAll(ctx context.Context, tx pgx.Tx, workspaceID string, recs []resolver.SourceRecordInput, now time.Time) ([]resolver.ResolveResult, error) {
+	results := make([]resolver.ResolveResult, 0, len(recs))
 	for _, in := range recs {
 		in.WorkspaceID = workspaceID
 		if in.FetchedAt.IsZero() {
@@ -110,13 +110,13 @@ func resolveAll(ctx context.Context, tx pgx.Tx, workspaceID string, recs []resol
 		if err != nil {
 			return nil, fmt.Errorf("resolve %s/%s: %w", in.SourceSystem, in.ExternalRef, err)
 		}
-		ids = append(ids, res.CanonicalID)
+		results = append(results, res)
 	}
-	return ids, nil
+	return results, nil
 }
 
 // storeLookup persists a provider answer: hits resolve and cache atomically; zero-hits cache only.
-func (s *Service) storeLookup(ctx context.Context, workspaceID, key string, recs []resolver.SourceRecordInput, now time.Time) ([]string, error) {
+func (s *Service) storeLookup(ctx context.Context, workspaceID, key string, recs []resolver.SourceRecordInput, pendingCharges []string, now time.Time) ([]resolver.ResolveResult, bool, error) {
 	var payload []byte
 	if len(recs) > 0 {
 		stored := make([]resolver.SourceRecordInput, len(recs))
@@ -129,44 +129,56 @@ func (s *Service) storeLookup(ctx context.Context, workspaceID, key string, recs
 		}
 		var err error
 		if payload, err = json.Marshal(stored); err != nil {
-			return nil, fmt.Errorf("enrich: marshal cache payload: %w", err)
+			return nil, false, fmt.Errorf("enrich: marshal cache payload: %w", err)
 		}
 	}
-	var ids []string
+	var results []resolver.ResolveResult
+	var charge bool
 	err := db.InTx(ctx, s.Pool, func(tx pgx.Tx) error {
 		// Lock order: workspace row before any source_fetch_cache write.
 		if err := resolver.LockWorkspace(ctx, tx, workspaceID); err != nil {
 			return err
 		}
 		var err error
-		if ids, err = resolveAll(ctx, tx, workspaceID, recs, now); err != nil {
+		if results, err = resolveAll(ctx, tx, workspaceID, recs, now); err != nil {
 			return err
+		}
+		if len(results) > 0 {
+			ids := make([]string, 0, len(results))
+			for _, result := range results {
+				ids = append(ids, result.CanonicalID)
+			}
+			// Read coverage while the resolver workspace lock keeps these links stable.
+			charge, err = hasUncoveredCompany(ctx, tx, workspaceID, ids, pendingCharges, now.Add(-s.CacheTTL))
+			if err != nil {
+				return err
+			}
 		}
 		return upsertCache(ctx, tx, s.Provider.Name(), key, payload, len(recs) == 0, now)
 	})
 	if err != nil {
-		return nil, fmt.Errorf("enrich: store lookup %s: %w", key, err)
+		return nil, false, fmt.Errorf("enrich: store lookup %s: %w", key, err)
 	}
-	return ids, nil
+	return results, charge, nil
 }
 
 // resolveCached resolves a cached non-zero-hit payload into workspaceID without touching the cache row.
-func (s *Service) resolveCached(ctx context.Context, workspaceID string, payload []byte, now time.Time) ([]string, error) {
+func (s *Service) resolveCached(ctx context.Context, workspaceID string, payload []byte, now time.Time) ([]resolver.ResolveResult, error) {
 	var recs []resolver.SourceRecordInput
 	if err := json.Unmarshal(payload, &recs); err != nil {
 		return nil, fmt.Errorf("enrich: decode cache payload: %w", err)
 	}
-	var ids []string
+	var results []resolver.ResolveResult
 	err := db.InTx(ctx, s.Pool, func(tx pgx.Tx) error {
 		if err := resolver.LockWorkspace(ctx, tx, workspaceID); err != nil {
 			return err
 		}
 		var err error
-		ids, err = resolveAll(ctx, tx, workspaceID, recs, now)
+		results, err = resolveAll(ctx, tx, workspaceID, recs, now)
 		return err
 	})
 	if err != nil {
 		return nil, fmt.Errorf("enrich: resolve cached: %w", err)
 	}
-	return ids, nil
+	return results, nil
 }

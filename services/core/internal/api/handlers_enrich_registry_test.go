@@ -62,12 +62,14 @@ func TestEnrichDiscoveredRegistryRows(t *testing.T) {
 		t.Fatalf("first quote credits_required = %v", got)
 	}
 	res := decodeRegistryRun(t, e.run(token, "run-sam", first, box))
-	if res.Hits != 1 || res.CreditsCommitted != 1 || len(res.Companies) != 1 ||
-		!slices.Equal(res.ChargedCompanies, res.Companies) {
+	if res.Hits != 1 || res.CreditsCommitted != 1 || len(res.Companies) != 1 {
 		t.Fatalf("first run = %+v", res)
 	}
 	if count := scalar[int](t, e.pool, "SELECT count(*) FROM source_records WHERE workspace_id=$1", ws); count != 2 {
 		t.Fatalf("first lookup stored %d source records, want 2", count)
+	}
+	if count := scalar[int](t, e.pool, "SELECT count(*) FROM enrichment_charges WHERE workspace_id=$1", ws); count != 2 {
+		t.Fatalf("first lookup covered %d source records, want 2", count)
 	}
 
 	second := []cand{
@@ -82,7 +84,7 @@ func TestEnrichDiscoveredRegistryRows(t *testing.T) {
 	rec := e.run(token, "run-overlap", second, box)
 	overlap := decodeRegistryRun(t, rec)
 	if overlap.Hits != 1 || overlap.Cached != 1 || overlap.CreditsCommitted != 0 ||
-		overlap.CreditsRefunded != 1 || len(overlap.ChargedCompanies) != 0 ||
+		overlap.CreditsRefunded != 1 ||
 		len(overlap.Companies) != 1 || overlap.Companies[0] != res.Companies[0] {
 		t.Fatalf("overlapping run = %+v", overlap)
 	}
@@ -93,6 +95,9 @@ func TestEnrichDiscoveredRegistryRows(t *testing.T) {
 	}
 	if count := scalar[int64](t, e.pool, "SELECT sum(committed_amount) FROM credit_reservations WHERE workspace_id=$1", ws); count != 1 {
 		t.Fatalf("committed credits = %d, want one for the canonical company", count)
+	}
+	if count := scalar[int](t, e.pool, "SELECT count(*) FROM enrichment_charges WHERE workspace_id=$1", ws); count != 2 {
+		t.Fatalf("overlap and replay left %d covered source records, want 2", count)
 	}
 	if err := ledger.CheckInvariants(t.Context(), e.pool, ws); err != nil {
 		t.Fatal(err)

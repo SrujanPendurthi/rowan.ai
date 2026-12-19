@@ -306,12 +306,13 @@ func Settle(ctx context.Context, pool *pgxpool.Pool, reservationID string, used 
 }
 
 // SettleInTx applies the same settlement as Settle in the caller's transaction.
-func SettleInTx(ctx context.Context, tx pgx.Tx, reservationID string, used int64, now time.Time) (Reservation, error) {
-	result, _, err := settleInTx(ctx, tx, reservationID, used, now)
+// It also reports whether this call changed a reserved reservation.
+func SettleInTx(ctx context.Context, tx pgx.Tx, reservationID string, used int64, now time.Time) (Reservation, bool, error) {
+	result, changed, err := settleInTx(ctx, tx, reservationID, used, now)
 	if err != nil {
-		return Reservation{}, fmt.Errorf("ledger: settle: %w", invalidRequestError(err))
+		return Reservation{}, false, fmt.Errorf("ledger: settle: %w", invalidRequestError(err))
 	}
-	return result, nil
+	return result, changed, nil
 }
 
 func settle(ctx context.Context, pool *pgxpool.Pool, reservationID string, used int64, now time.Time) (Reservation, bool, error) {

@@ -27,7 +27,7 @@ const quote = {
 };
 const result = {
   run_id: uuid(701), reservation_id: uuid(702), status: 'completed', hits: 2, zero_hits: 0,
-  failed: 0, cached: 0, unprocessed: 0, credits_committed: 2, credits_refunded: 0, companies: [], charged_companies: [],
+  failed: 0, cached: 0, unprocessed: 0, credits_committed: 2, credits_refunded: 0, companies: [],
 };
 
 function company(n: number, overrides: Partial<RegistryCandidate> = {}): RegistryCandidate {
