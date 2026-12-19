@@ -51,3 +51,12 @@ scripts/test-restore.sh
 ```
 
 The script creates two scratch databases and compares their row counts and migration history. It also checks that a second restore is refused and leaves the data intact. It cleans up the scratch databases on exit.
+
+### Recorded local baseline (2026-12-18)
+
+Exercised locally on Mac with native PostgreSQL 17 against synthetic data (1.66M registry rows — 1.4M Sunbiz, 160k DBPR, 100k SAM — and 139k signals, 3.8 GB database; production hardware and real Florida files will differ):
+
+- `scripts/test-restore.sh` passed.
+- Full-size backup took 12 s (241 MB bundle); restore into an empty database took 73 s.
+- Row counts and content hashes of every table, all indexes, and all constraints matched.
+- Repeat this verification on the deployed server.

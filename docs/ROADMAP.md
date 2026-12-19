@@ -14,8 +14,8 @@ Items marked **(proposed)** are the author's calls and have not been confirmed b
 | 4 | Connectors: SAM.gov, Florida Sunbiz, Florida DBPR | `2026-11-20-rowan-connectors-v1.md` | Merged |
 | 2 | BFF: accounts, sessions, API keys, proxy | `2026-11-21-rowan-bff-v1.md` | Merged |
 | 3 | Web app | `2026-11-21-rowan-web-v1.md` | Merged to `main` on 2026-12-18 (with click-through fixes); browser click-through done 2026-12-04 |
-| 6 | Registry discovery and enrichment overlap guard | `2026-11-30-rowan-discovery-v1.md` | Merged to `main` on 2026-12-18; full-size load search-speed test not yet done |
-| 7 | Deployment and account recovery | `2026-11-30-rowan-ops-v1.md` (account-free part) | Account-free ops part merged to `main` on 2026-12-18; backup restore test not yet done; account recovery and live deployment wait on decisions |
+| 6 | Registry discovery and enrichment overlap guard | `2026-11-30-rowan-discovery-v1.md` | Merged to `main` on 2026-12-18; synthetic full-size search-speed check passed (real-file timing stays in Pilot) |
+| 7 | Deployment and account recovery | `2026-11-30-rowan-ops-v1.md` (account-free part) | Account-free ops part merged to `main` on 2026-12-18; local restore rehearsal passed (must repeat on deployed server); account recovery and live deployment wait on decisions |
 | Pilot | Real Florida data with real users | None | Not started (pilot-prep fixes on `feat/pilot-prep-v1`; waiting on pilot users, lawyer, and Sunbiz files) |
 | 5 | Stripe billing | `2026-11-30-rowan-billing-v1.md` | Built on separate unmerged branches (`feat/billing-v1`, `feat/billing-test-mode`), not merged to `main`; waiting on Stripe account owner and exact prices |
 | 4b | More post-sale signals and commercial data | None | Not started |
@@ -45,7 +45,7 @@ Done when:
 
 ### Stage 2: Plan 6, registry discovery
 
-Plan 6 merged to `main` on 2026-12-18; the end-to-end sourcing loop and concurrent-run overlap tests pass, while the search-speed test on a full-size Florida load is not yet done.
+Plan 6 merged to `main` on 2026-12-18; the end-to-end sourcing loop, concurrent-run overlap tests, and synthetic full-size search-speed check pass. Real-file timing stays a Stage 4 pilot item.
 
 **Why first:** Previously `POST /v1/discovery/search` returned only companies already enriched in the workspace (`services/core/internal/api/handlers_buybox.go`), while the loaded registry was read only by the per-candidate lookup in `registry/provider.go`—forcing users to bring their own candidate list as CSV. Finding companies from a Buy-Box is the product's core promise and PRD §3 step 2, and a pilot without it would test the wrong thing.
 
@@ -62,11 +62,11 @@ Done when:
 
 - From an empty workspace and no CSV, a user goes from Buy-Box to candidates to quote to enrichment to export. (Implemented and tested.)
 - Two concurrent runs that share candidates charge each shared lookup once, proven by a test. (Implemented and tested.)
-- Search against a full-size Florida load meets a response-time target set in the plan. (Not yet tested.)
+- Search against a full-size Florida load meets a response-time target set in the plan. (Done on synthetic data: 1.66M registry rows — 1.4M Sunbiz, 160k DBPR, 100k SAM — and 139k signals in a 3.8 GB native PostgreSQL 17 database on Mac on 2026-12-18. API medians with the city index against a 5 s search timeout: 1–5 ms for state, NAICS, city, license, and paging; 22 ms for license plus a large city; ~385 ms for post-sale only, 1.8 s on the first uncached call; 150 ms for the license-type list. Production hardware and real Florida files will differ; real-file timing stays a pilot item.)
 
 ### Stage 3: Plan 7, deployment and account recovery
 
-The account-free ops part (production Compose, Dockerfiles, CI workflow, backup/restore scripts, and session, idempotency, and restricted-SAM reporting commands) merged to `main` on 2026-12-18. Live deployment, backup restore testing, automated browser tests, object storage, scheduled loads, restricted-SAM removal, and email-backed account recovery remain.
+The account-free ops part (production Compose, Dockerfiles, CI workflow, backup/restore scripts, and session, idempotency, and restricted-SAM reporting commands) merged to `main` on 2026-12-18. Local backup/restore rehearsal passed; live deployment, deployed-server restore verification, automated browser tests, object storage, scheduled loads, restricted-SAM removal, and email-backed account recovery remain.
 
 Scope:
 
@@ -85,7 +85,7 @@ One instance of each service is enough for the pilot. The rate limiters and logi
 Done when:
 
 - A new user can sign up, verify an email, reset a password and run the sourcing loop on the deployed site.
-- A restore from backup has been performed and checked. (Not yet tested.)
+- A restore from backup has been performed and checked. (Exercised locally on 2026-12-18 on Mac with native PostgreSQL 17 and the 3.8 GB synthetic dataset — `scripts/test-restore.sh` passed, and full-size backup/restore took 12 s for a 241 MB bundle and 73 s into an empty database with matching row counts, content hashes, indexes, and constraints; must be repeated on the deployed server.)
 - A failing test blocks a merge.
 
 ### Stage 4: Florida pilot
@@ -93,6 +93,7 @@ Done when:
 Scope:
 
 - First full Florida load. Tune the Sunbiz event keyword rules from the unmapped-event report.
+- Re-time discovery search on real Florida files (synthetic Stage 2 benchmarks may differ from production hardware and real data).
 - Check merge quality on a hand-labeled sample. Records that share only legal name, principal and state score 0.88 (`resolver/score.go`) against the 0.85 auto-merge threshold, so give that rule extra attention.
 - Check exact-name recall, and decide whether fuzzy matching is needed.
 - Pilot measurement commands exist (`rowanctl pilot merge-sample`, `rowanctl pilot name-recall`, and `TopUnmapped` from `rowanctl load sunbiz-events`).
