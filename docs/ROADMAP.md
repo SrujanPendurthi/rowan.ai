@@ -1,6 +1,6 @@
 # Rowan Roadmap
 
-Updated 2026-11-30. Scope comes from `PRD.md` and `Architecture.md`. Roles and review come from `docs/agent-workflow.md`.
+Updated 2026-12-18. Scope comes from `PRD.md` and `Architecture.md`. Roles and review come from `docs/agent-workflow.md`.
 
 This file orders the work and says when each stage is done. Each stage gets its own detailed plan in `docs/superpowers/plans/` when it starts, not before. Update this file when a stage starts or finishes.
 
@@ -13,11 +13,11 @@ Items marked **(proposed)** are the author's calls and have not been confirmed b
 | 1 | Go core: ledger, resolver, evaluator, enrichment, export, agent API | `2026-11-20-rowan-core-v1.md` | Merged |
 | 4 | Connectors: SAM.gov, Florida Sunbiz, Florida DBPR | `2026-11-20-rowan-connectors-v1.md` | Merged |
 | 2 | BFF: accounts, sessions, API keys, proxy | `2026-11-21-rowan-bff-v1.md` | Merged |
-| 3 | Web app | `2026-11-21-rowan-web-v1.md` | Built and tested on `feat/web-v1`; needs a browser click-through and merge approval |
+| 3 | Web app | `2026-11-21-rowan-web-v1.md` | Built and tested on `feat/web-v1`; browser click-through done 2026-12-04; merge approved 2026-12-18 and pending |
 | 6 | Registry discovery and enrichment overlap guard | `2026-11-30-rowan-discovery-v1.md` | Built and tested on `feat/discovery-v1`; full-size load not tried |
-| 7 | Deployment and account recovery | `2026-11-30-rowan-ops-v1.md` (account-free part) | Built on `feat/ops-v1`; images, backup scripts and CI not run; hosting and email wait on decisions |
+| 7 | Deployment and account recovery | `2026-11-30-rowan-ops-v1.md` (account-free part) | Built on `feat/ops-v1`; CI workflow written, not yet run; images and backup scripts not run; hosting and email wait on decisions |
 | Pilot | Real Florida data with real users | None | Not started |
-| 5 | Stripe billing | `2026-11-30-rowan-billing-v1.md` | Planned |
+| 5 | Stripe billing | `2026-11-30-rowan-billing-v1.md` | Built on separate unmerged branches (`feat/billing-v1`, `feat/billing-test-mode`), waiting on a Stripe test account |
 | 4b | More post-sale signals and commercial data | None | Not started |
 | 8 | Teams | None | Not started |
 | 9 | More states | None | Not started |
@@ -40,8 +40,8 @@ Done when:
 
 - Hydrogen's review of the last fix commit leaves no blocker or important finding.
 - `make test` and the web production build pass.
-- Opus accepts the task diff and the user approves the merge.
-- Someone has clicked through the sourcing loop once in a real browser. Automated browser tests come in Plan 7.
+- Opus accepts the task diff and the user approves the merge. (Approved 2026-12-18, merge pending.)
+- Someone has clicked through the sourcing loop once in a real browser. Automated browser tests come in Plan 7. (Click-through done 2026-12-04.)
 
 ### Stage 2: Plan 6, registry discovery
 
@@ -91,6 +91,7 @@ Scope:
 - First full Florida load. Tune the Sunbiz event keyword rules from the unmapped-event report.
 - Check merge quality on a hand-labeled sample. Records that share only legal name, principal and state score 0.88 (`resolver/score.go`) against the 0.85 auto-merge threshold, so give that rule extra attention.
 - Check exact-name recall, and decide whether fuzzy matching is needed.
+- Pilot measurement commands exist (`rowanctl pilot merge-sample`, `rowanctl pilot name-recall`, and `TopUnmapped` from `rowanctl load sunbiz-events`).
 - One or two searchers or small firms use it on a real thesis. Credits are granted by hand with `rowanctl`.
 
 Done when these are measured and written down, with targets **(proposed)**:

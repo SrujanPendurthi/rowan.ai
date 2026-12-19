@@ -4,7 +4,7 @@ Rowan core is the agent-facing service behind `rowan.ai`. It resolves company re
 
 ## Prerequisites
 
-Go (see `go.mod`), Docker with Compose, `curl`.
+Go (see `go.mod`), Docker with Compose (or local PostgreSQL 17), `curl`.
 
 ## Run
 
@@ -18,6 +18,22 @@ ROWAN_PROVIDER=fake ROWAN_ARTIFACT_DIR=./artifacts go run ./services/core/cmd/co
 ```
 
 The server migrates the database on start. `ROWAN_PROVIDER=fake` returns zero hits for every lookup. `ROWAN_PROVIDER=registry` answers lookups from loaded public-record data (see Data sources).
+
+### Without Docker
+
+`make test` works with any PostgreSQL 17 instance on `localhost:54329` that has role `rowan`, password `rowan`, database `rowan`, and server timezone `UTC` (ledger tests fail on `timestamptz::date` comparisons otherwise).
+
+Homebrew example:
+
+```sh
+pg_ctl -D /opt/homebrew/var/postgresql@17 -o "-p 54329 -c timezone=UTC" start
+psql -h localhost -p 54329 -d postgres -c "CREATE ROLE rowan WITH LOGIN PASSWORD 'rowan' CREATEDB;"
+createdb -h localhost -p 54329 -O rowan rowan
+```
+
+### CI
+
+`.github/workflows/ci.yml` runs `make test` and the `apps/web` production build (`npm run build`) against PostgreSQL 17 on pushes and pull requests. It has not yet run on GitHub Actions because this branch needs a push.
 
 ## Seed
 
@@ -52,12 +68,26 @@ go run ./services/core/cmd/rowanctl fetch dbpr                    # downloads bo
 SAM_API_KEY=... go run ./services/core/cmd/rowanctl fetch sam --month 11/2026
 ```
 
-Each command prints its load stats as one JSON line. Re-loading a file is idempotent. Changes between loads become dated signals that feed each company's `proxy_summary`.
+Each command prints its load stats as one JSON line. Re-loading a file is idempotent. Changes between loads become dated signals that feed each company's `proxy_summary`. `rowanctl load sunbiz-events FILE` reports `Unmapped` and `TopUnmapped` (up to 20 descriptions sorted by count, including unusable event dates and IDs) in its JSON output.
 
 - A personal SAM.gov key allows 10 requests/day. Use one `fetch sam` per month; the key is never stored or printed.
 - Registry data is shared public data (global tables). `source_records`, companies, and credits stay per workspace.
 - Fetched files are cited by source name (DBPR URL file name; SAM `SAM_PUBLIC_MONTHLY_V2_YYYYMM.zip` built from `--month`), like `load`.
 - Schedule `fetch dbpr` weekly and `fetch sam` monthly from cron; there is no in-process scheduler.
+
+## Pilot
+
+These commands run against an already migrated database and write summary counts to `stderr`. File outputs refuse to overwrite an existing file.
+
+```sh
+go run ./services/core/cmd/rowanctl pilot merge-sample --n 200 [--seed N] --out sample.csv
+go run ./services/core/cmd/rowanctl pilot name-recall --in names.csv [--state FL] [--misses misses.csv]
+go run ./services/core/cmd/rowanctl load sunbiz-events corevent.txt
+```
+
+- `pilot merge-sample`: samples active auto-merges (`score >= 0.85`). It uses the matched record stored on each auto-merge (migration `0015`); links created before `0015`, or whose matched record was moved or split out, are skipped and counted as `unresolved` on `stderr`, and restricted records are skipped and counted as `restricted`. At least half the sample (rounded up) is reserved for scores under `0.90` when available, filling remaining slots from the other band. CSV columns: `matched_source`, `matched_source_id`, `matched_legal_name`, `matched_principal`, `matched_city`, `matched_state`, `merged_source`, `merged_source_id`, `merged_legal_name`, `merged_principal`, `merged_city`, `merged_state`, `score`, `match_reasons`, `label`, `notes`.
+- `pilot name-recall`: reads an input CSV with one `name` column, normalizes names, and checks indexed `registry_entities` names (optionally restricted to a two-letter `--state`). It writes missed input rows as CSV to `--misses` (or `stdout` by default) and prints `hits`, `total`, and `recall` to `stderr`.
+- `load sunbiz-events FILE`: prints JSON with `Unmapped` and `TopUnmapped` (up to 20 `"DESC (n)"` entries by count) to guide keyword-rule tuning.
 
 ## Use
 
