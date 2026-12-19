@@ -130,10 +130,10 @@ func Export(ctx context.Context, pool *pgxpool.Pool, artifactDir string, req Req
 	return result, nil
 }
 
-type companyRow struct{ id, name, fit, score string }
+type companyRow struct{ id, name, fit string }
 
 func buildCSV(ctx context.Context, tx pgx.Tx, req Request, tier ledger.Tier) (Result, error) {
-	rows, err := tx.Query(ctx, `SELECT c.id::text,c.display_name,e.fit,e.overall_score::text
+	rows, err := tx.Query(ctx, `SELECT c.id::text,c.display_name,e.fit
  FROM buy_box_evaluations e JOIN canonical_companies c ON c.id=e.canonical_company_id
  WHERE e.buy_box_id=$1 AND c.workspace_id=$2 AND (cardinality($3::text[])=0 OR e.fit=ANY($3::text[]))
  ORDER BY e.overall_score DESC,c.id ASC`, req.BuyBoxID, req.WorkspaceID, append([]string{}, req.Fit...))
@@ -142,7 +142,7 @@ func buildCSV(ctx context.Context, tx pgx.Tx, req Request, tier ledger.Tier) (Re
 	}
 	companies, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (companyRow, error) {
 		var c companyRow
-		err := row.Scan(&c.id, &c.name, &c.fit, &c.score)
+		err := row.Scan(&c.id, &c.name, &c.fit)
 		return c, err
 	})
 	if err != nil {
@@ -158,7 +158,7 @@ func buildCSV(ctx context.Context, tx pgx.Tx, req Request, tier ledger.Tier) (Re
 	}
 	var buf bytes.Buffer
 	writer := csv.NewWriter(&buf)
-	header := []string{"canonical_company_id", "display_name", "fit", "overall_score"}
+	header := []string{"canonical_company_id", "display_name", "fit"}
 	for _, col := range req.Columns {
 		header = append(header, col, col+"__data_quality_status", col+"__source")
 	}
@@ -175,7 +175,7 @@ func buildCSV(ctx context.Context, tx pgx.Tx, req Request, tier ledger.Tier) (Re
 		if err != nil {
 			return Result{}, err
 		}
-		record := []string{company.id, company.name, company.fit, company.score}
+		record := []string{company.id, company.name, company.fit}
 		for _, col := range req.Columns {
 			value, status, source := "", string(quality.Missing), ""
 			if best, ok := quality.BestCitation(citations[col]); ok {

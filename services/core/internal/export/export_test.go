@@ -100,7 +100,7 @@ func runExport(t *testing.T, f fixture) (Result, [][]string, string) {
 func TestExportRedactsForSolo(t *testing.T) {
 	f := seed(t, ledger.Solo)
 	result, rows, _ := runExport(t, f)
-	if rows[1][4] != "[REDACTED]" || rows[1][5] != "commercial_estimate" || rows[1][6] != "vendor:ref@2026-11-20T12:00:00Z" {
+	if rows[1][3] != "[REDACTED]" || rows[1][4] != "commercial_estimate" || rows[1][5] != "vendor:ref@2026-11-20T12:00:00Z" {
 		t.Fatalf("row: %v", rows[1])
 	}
 	if !reflect.DeepEqual(result.RedactedFields, []string{"revenue_cents"}) {
@@ -110,7 +110,7 @@ func TestExportRedactsForSolo(t *testing.T) {
 func TestExportAllowsForFund(t *testing.T) {
 	f := seed(t, ledger.Fund)
 	result, rows, _ := runExport(t, f)
-	if rows[1][4] != "1234567890123456789" || len(result.RedactedFields) != 0 {
+	if rows[1][3] != "1234567890123456789" || len(result.RedactedFields) != 0 {
 		t.Fatalf("row/result: %v %+v", rows[1], result)
 	}
 }
@@ -135,7 +135,7 @@ func TestExportCity(t *testing.T) {
 				"city", "city__data_quality_status", "city__source"}
 			wantRow := []string{"1 Main St", "verified_filing", "vendor:ref@2026-11-20T12:00:00Z",
 				tc.city, "verified_filing", "vendor:ref@2026-11-20T12:00:00Z"}
-			if !reflect.DeepEqual(rows[0][4:], wantHeader) || !reflect.DeepEqual(rows[1][4:], wantRow) {
+			if !reflect.DeepEqual(rows[0][3:], wantHeader) || !reflect.DeepEqual(rows[1][3:], wantRow) {
 				t.Fatalf("CSV = %v", rows)
 			}
 			if !reflect.DeepEqual(result.RedactedFields, tc.redacted) {
@@ -149,14 +149,14 @@ func TestExportDisplayOnlyAlwaysRedacted(t *testing.T) {
 	f := seed(t, ledger.Fund)
 	execSQL(t, f.pool, `UPDATE field_citations SET export_policy='display_only'`)
 	_, rows, _ := runExport(t, f)
-	if rows[1][4] != "[REDACTED]" {
+	if rows[1][3] != "[REDACTED]" {
 		t.Fatal(rows[1])
 	}
 }
 func TestExportAudited(t *testing.T) {
 	f := seed(t, ledger.Solo)
 	result, rows, dir := runExport(t, f)
-	wantHeader := []string{"canonical_company_id", "display_name", "fit", "overall_score", "revenue_cents", "revenue_cents__data_quality_status", "revenue_cents__source"}
+	wantHeader := []string{"canonical_company_id", "display_name", "fit", "revenue_cents", "revenue_cents__data_quality_status", "revenue_cents__source"}
 	if !reflect.DeepEqual(rows[0], wantHeader) {
 		t.Fatal(rows[0])
 	}
@@ -257,7 +257,7 @@ func TestExportBestCitationMissingAndJSON(t *testing.T) {
 	citation(t, f, "headcount", json.RawMessage(`true`), quality.VerifiedFiling, quality.Allow, exportTime)
 	citation(t, f, "phone", json.RawMessage(`""`), quality.VerifiedFiling, quality.Allow, exportTime)
 	_, rows, _ := runExport(t, f)
-	if rows[1][4] != "Best, Inc." || rows[1][7] != "true" || rows[1][10] != "" || rows[1][11] != "missing" || rows[1][12] != "" || rows[1][13] != "" {
+	if rows[1][3] != "Best, Inc." || rows[1][6] != "true" || rows[1][9] != "" || rows[1][10] != "missing" || rows[1][11] != "" || rows[1][12] != "" {
 		t.Fatal(rows[1])
 	}
 }
@@ -275,7 +275,7 @@ func TestExportFormulaGuard(t *testing.T) {
 		t.Fatal(rows[1])
 	}
 	for i := range f.req.Columns {
-		if !strings.HasPrefix(rows[1][4+i*3], "'") || !strings.HasPrefix(rows[1][6+i*3], "'@vendor:") {
+		if !strings.HasPrefix(rows[1][3+i*3], "'") || !strings.HasPrefix(rows[1][5+i*3], "'@vendor:") {
 			t.Fatal(rows[1])
 		}
 	}

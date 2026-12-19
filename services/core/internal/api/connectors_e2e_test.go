@@ -206,10 +206,10 @@ func TestConnectorsSourcingLoop(t *testing.T) {
 		t.Helper()
 		headers, body := call("POST", "/v1/exports", key, req, nil, 200)
 		rows, err := csv.NewReader(bytes.NewReader(body)).ReadAll()
-		if err != nil || len(rows) != 2 || len(rows[1]) != 10 ||
-			rows[1][0] != companyID || rows[1][4] != value || rows[1][5] != "verified_filing" ||
-			!strings.HasPrefix(rows[1][6], "sam:") || rows[0][8] != "revenue_cents__data_quality_status" ||
-			rows[1][7] != "" || rows[1][8] != "missing" || headers.Get("Content-Type") != "text/csv; charset=utf-8" ||
+		if err != nil || len(rows) != 2 || len(rows[1]) != 9 ||
+			rows[1][0] != companyID || rows[1][3] != value || rows[1][4] != "verified_filing" ||
+			!strings.HasPrefix(rows[1][5], "sam:") || rows[0][7] != "revenue_cents__data_quality_status" ||
+			rows[1][6] != "" || rows[1][7] != "missing" || headers.Get("Content-Type") != "text/csv; charset=utf-8" ||
 			headers.Get("X-Rowan-Redacted-Fields") != redacted {
 			t.Fatalf("export: body=%q, headers=%v, err=%v", body, headers, err)
 		}
