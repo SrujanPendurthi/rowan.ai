@@ -83,6 +83,15 @@ type RunResult struct {
 	CreditsCommitted int64    `json:"credits_committed"`
 	CreditsRefunded  int64    `json:"credits_refunded"`
 	Companies        []string `json:"companies"`
+	// ChargedCompanies holds the canonical IDs returned by charged lookups.
+	ChargedCompanies []string `json:"charged_companies"`
+}
+
+func decodeRunResult(raw []byte) (RunResult, error) {
+	// Older results have no charge history.
+	res := RunResult{ChargedCompanies: []string{}}
+	err := json.Unmarshal(raw, &res)
+	return res, err
 }
 
 func (s *Service) now() time.Time {
@@ -232,8 +241,8 @@ func (s *Service) claimRun(ctx context.Context, workspaceID, idemKey, buyBoxID s
 			}
 			return "", &res, nil
 		}
-		var stored RunResult
-		if err := json.Unmarshal(raw, &stored); err != nil {
+		stored, err := decodeRunResult(raw)
+		if err != nil {
 			return "", nil, fmt.Errorf("enrich: decode stored run: %w", err)
 		}
 		return "", &stored, nil
@@ -254,7 +263,7 @@ func (s *Service) releaseLease(ctx context.Context, workspaceID, runID string) {
 func (s *Service) recoverAbandoned(ctx context.Context, runID, reservationID string) (RunResult, error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleTimeout)
 	defer cancel()
-	res := RunResult{RunID: runID, ReservationID: reservationID, Companies: []string{}, Status: "failed"}
+	res := RunResult{RunID: runID, ReservationID: reservationID, Companies: []string{}, ChargedCompanies: []string{}, Status: "failed"}
 	if reservationID != "" {
 		_, err := ledger.Settle(ctx, s.Pool, reservationID, 0, s.now())
 		if err != nil && !errors.Is(err, ledger.ErrIdempotencyConflict) {
@@ -271,9 +280,16 @@ func (s *Service) recoverAbandoned(ctx context.Context, runID, reservationID str
 	if err != nil {
 		return RunResult{}, fmt.Errorf("enrich: marshal result: %w", err)
 	}
-	if _, err := s.Pool.Exec(ctx, `UPDATE enrichment_runs SET status='failed', result=$2, finished_at=$3 WHERE id=$1 AND result IS NULL`,
-		runID, raw, s.now()); err != nil {
+	tag, err := s.Pool.Exec(ctx, `UPDATE enrichment_runs SET status='failed', result=$2, finished_at=$3 WHERE id=$1 AND result IS NULL`,
+		runID, raw, s.now())
+	if err != nil {
 		return RunResult{}, fmt.Errorf("enrich: finalize abandoned run: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		if err := s.Pool.QueryRow(ctx, `SELECT result FROM enrichment_runs WHERE id=$1`, runID).Scan(&raw); err != nil {
+			return RunResult{}, fmt.Errorf("enrich: load finalized run: %w", err)
+		}
+		return decodeRunResult(raw)
 	}
 	return res, nil
 }
@@ -288,7 +304,7 @@ func (s *Service) dropRun(ctx context.Context, runID string) error {
 	return nil
 }
 
-// Run reserves one credit per uncached candidate, enriches, commits hits, and refunds the rest.
+// Run reserves one credit per uncached distinct lookup and charges hits that add uncovered companies.
 // Reusing idemKey replays the stored result without calling the provider or the ledger.
 func (s *Service) Run(ctx context.Context, workspaceID, apiKeyID, idemKey, buyBoxID string, cs []Candidate) (RunResult, error) {
 	if idemKey == "" {
@@ -342,7 +358,7 @@ type group struct {
 	n   int
 }
 
-// groupByIdentity collapses candidates with the same cacheKey so each identity is looked up and billed once.
+// groupByIdentity collapses candidates with the same cacheKey into one lookup.
 func groupByIdentity(workspaceID string, cs []Candidate) []group {
 	idx := map[string]int{}
 	var out []group
@@ -370,7 +386,7 @@ func (s *Service) execute(ctx context.Context, lookupDeadline time.Time, workspa
 		return RunResult{}, errors.Join(err, s.dropRun(ctx, runID))
 	}
 	var billable, hitCached []group
-	res := RunResult{RunID: runID, Companies: []string{}}
+	res := RunResult{RunID: runID, Companies: []string{}, ChargedCompanies: []string{}}
 	for _, g := range groups {
 		row, ok := cached[g.key]
 		switch {
@@ -382,7 +398,13 @@ func (s *Service) execute(ctx context.Context, lookupDeadline time.Time, workspa
 			hitCached = append(hitCached, g)
 		}
 	}
+	// Only charges cover a company; counting free cached hits would let refreshes chain for free.
+	covered := map[string]struct{}{}
 	if len(billable) > 0 {
+		covered, err = s.recentChargedCompanies(ctx, workspaceID, now)
+		if err != nil {
+			return RunResult{}, errors.Join(err, s.dropRun(ctx, runID))
+		}
 		r, err := ledger.Reserve(ctx, s.Pool, ledger.ReserveRequest{WorkspaceID: workspaceID, APIKeyID: apiKeyID,
 			IdempotencyKey: idemKey, Amount: int64(len(billable))}, now)
 		if err == nil && r.Status != "reserved" {
@@ -407,8 +429,9 @@ func (s *Service) execute(ctx context.Context, lookupDeadline time.Time, workspa
 		}
 	}
 	var runErr error
-	// Lookup-level counters drive the ledger; res counters are per ref.
-	lookupHits, lookupFailed, cachedHits := 0, 0, 0
+	// Lookup-level counters drive settlement and status; res counters are per ref.
+	var used int64
+	lookupFailed, cachedHits := 0, 0
 	for _, g := range hitCached {
 		if runErr = ctx.Err(); runErr != nil {
 			break
@@ -422,6 +445,7 @@ func (s *Service) execute(ctx context.Context, lookupDeadline time.Time, workspa
 		res.Cached += g.n
 		cachedHits++
 	}
+	charged := map[string]struct{}{}
 	storeBudget := s.storeTimeout
 	if storeBudget == 0 {
 		storeBudget = storeLookupTimeout
@@ -465,65 +489,111 @@ func (s *Service) execute(ctx context.Context, lookupDeadline time.Time, workspa
 			res.ZeroHits += g.n
 		default:
 			res.Hits += g.n
-			lookupHits++
 			add(ids)
+			uncovered := false
+			for _, id := range ids {
+				if _, ok := covered[id]; !ok {
+					uncovered = true
+				}
+				covered[id] = struct{}{}
+			}
+			if uncovered {
+				used++
+				for _, id := range ids {
+					charged[id] = struct{}{}
+				}
+			}
 		}
-	}
-	res.Unprocessed = len(cs) - (res.Hits + res.ZeroHits + res.Failed + res.Cached)
-	return s.finish(ctx, res, companies, len(billable), lookupHits, lookupFailed, cachedHits, runErr)
-}
-
-// finish starts a fresh settlement budget after all lookup writes have returned.
-func (s *Service) finish(ctx context.Context, res RunResult, companies map[string]struct{}, billable, lookupHits, billableFailed, cachedHits int, runErr error) (RunResult, error) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleTimeout)
-	defer cancel()
-	if res.ReservationID != "" {
-		settled, err := ledger.Settle(ctx, s.Pool, res.ReservationID, int64(lookupHits), s.now())
-		switch {
-		case err == nil:
-			res.CreditsCommitted = settled.CommittedAmount
-		case errors.Is(err, ledger.ErrIdempotencyConflict):
-			// ReleaseStale already refunded the reservation: hits are delivered free.
-			res.CreditsCommitted = 0
-		default:
-			return res, fmt.Errorf("enrich: settle: %w", err)
-		}
-		res.CreditsRefunded = int64(billable) - res.CreditsCommitted
 	}
 	for id := range companies {
 		res.Companies = append(res.Companies, id)
 	}
+	for id := range charged {
+		res.ChargedCompanies = append(res.ChargedCompanies, id)
+	}
 	sort.Strings(res.Companies)
+	sort.Strings(res.ChargedCompanies)
+	res.Unprocessed = len(cs) - (res.Hits + res.ZeroHits + res.Failed + res.Cached)
 	res.Status = "completed"
 	switch {
 	case res.Unprocessed > 0 || runErr != nil:
 		res.Status = "partial"
-	case billable > 0 && billableFailed == billable && cachedHits == 0:
+	case len(billable) > 0 && lookupFailed == len(billable) && cachedHits == 0:
 		res.Status = "failed"
 	}
-	raw, err := json.Marshal(res)
+	return s.finish(ctx, workspaceID, res, used, int64(len(billable)))
+}
+
+// recentChargedCompanies reads coverage from settled runs under the workspace lease.
+func (s *Service) recentChargedCompanies(ctx context.Context, workspaceID string, now time.Time) (map[string]struct{}, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT DISTINCT jsonb_array_elements_text(result->'charged_companies')
+		FROM enrichment_runs WHERE workspace_id=$1 AND finished_at > $2`, workspaceID, now.Add(-s.CacheTTL))
 	if err != nil {
-		return res, fmt.Errorf("enrich: marshal result: %w", err)
+		return nil, fmt.Errorf("enrich: read charged companies: %w", err)
 	}
-	var id string
-	err = s.Pool.QueryRow(ctx, `UPDATE enrichment_runs SET reservation_id=NULLIF($2,'')::uuid, status=$3,
-		hit_count=$4, zero_hit_count=$5, failed_count=$6, result=$7, finished_at=$8 WHERE id=$1 AND result IS NULL RETURNING id::text`,
-		res.RunID, res.ReservationID, res.Status, res.Hits, res.ZeroHits, res.Failed, raw, s.now()).Scan(&id)
-	if errors.Is(err, pgx.ErrNoRows) {
-		// Another path (abandoned-run recovery) already finalized the row: its result is authoritative.
-		var stored RunResult
-		var rawStored []byte
-		if err := s.Pool.QueryRow(ctx, `SELECT result FROM enrichment_runs WHERE id=$1`, res.RunID).Scan(&rawStored); err != nil {
-			return res, fmt.Errorf("enrich: load finalized run: %w", err)
-		}
-		if err := json.Unmarshal(rawStored, &stored); err != nil {
-			return res, fmt.Errorf("enrich: decode finalized run: %w", err)
-		}
-		return stored, nil
-	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
 	if err != nil {
-		return res, fmt.Errorf("enrich: finalize run: %w", err)
+		return nil, fmt.Errorf("enrich: read charged companies: %w", err)
 	}
-	// A persisted result is authoritative; an interrupted run is represented by its status.
+	covered := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		covered[id] = struct{}{}
+	}
+	return covered, nil
+}
+
+// finish settles credits and writes charge history atomically with a fresh timeout.
+func (s *Service) finish(ctx context.Context, workspaceID string, res RunResult, used, billable int64) (RunResult, error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleTimeout)
+	defer cancel()
+	err := db.InTx(ctx, s.Pool, func(tx pgx.Tx) error {
+		var raw []byte
+		if err := tx.QueryRow(ctx, `SELECT result FROM enrichment_runs WHERE id=$1 FOR UPDATE`, res.RunID).Scan(&raw); err != nil {
+			return err
+		}
+		if raw != nil {
+			// Abandoned-run recovery already finalized this run.
+			var err error
+			res, err = decodeRunResult(raw)
+			return err
+		}
+
+		// Hold the lease through commit so an expired owner cannot settle after a takeover.
+		var owner string
+		err := tx.QueryRow(ctx, `SELECT run_id::text FROM enrichment_leases
+			WHERE workspace_id=$1 AND run_id=$2 FOR UPDATE`, workspaceID, res.RunID).Scan(&owner)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrWorkspaceBusy
+		}
+		if err != nil {
+			return err
+		}
+
+		now := s.now()
+		if res.ReservationID != "" {
+			settled, err := ledger.SettleInTx(ctx, tx, res.ReservationID, used, now)
+			switch {
+			case err == nil:
+				res.CreditsCommitted = settled.CommittedAmount
+			case errors.Is(err, ledger.ErrIdempotencyConflict):
+				// ReleaseStale already refunded the reservation: hits are delivered free.
+				res.ChargedCompanies = []string{}
+			default:
+				return err
+			}
+			res.CreditsRefunded = billable - res.CreditsCommitted
+		}
+		raw, err = json.Marshal(res)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `UPDATE enrichment_runs SET status=$2, hit_count=$3, zero_hit_count=$4,
+			failed_count=$5, result=$6, finished_at=$7 WHERE id=$1`,
+			res.RunID, res.Status, res.Hits, res.ZeroHits, res.Failed, raw, now)
+		return err
+	})
+	if err != nil {
+		return RunResult{}, fmt.Errorf("enrich: finalize run: %w", err)
+	}
 	return res, nil
 }

@@ -122,6 +122,8 @@ export const EnrichmentRunSchema = z.object({
   credits_committed: count,
   credits_refunded: count,
   companies: z.array(z.uuid()),
+  // Older idempotent responses can omit charge history.
+  charged_companies: z.array(z.uuid()).default([]),
 });
 export type EnrichmentRun = z.infer<typeof EnrichmentRunSchema>;
 

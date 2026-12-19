@@ -263,7 +263,11 @@ func TestCacheIsolatedPerWorkspace(t *testing.T) {
 	cs := cands(1)
 	p := hitProvider(cs, nil, nil)
 	s := newService(pool, p)
-	mustRun(t, s, a, "k", "", cs)
+	first := mustRun(t, s, a, "k", "", cs)
+	assertCharge(t, pool, a, first, 1, 0, first.Companies)
+	if covered, err := s.recentChargedCompanies(t.Context(), b, testNow); err != nil || len(covered) != 0 {
+		t.Fatalf("workspace B had coverage before any runs: %v, %v", covered, err)
+	}
 	q, err := s.Quote(context.Background(), b, cs)
 	if err != nil || q.AlreadyEnriched != 0 || q.Billable != 1 {
 		t.Fatalf("Quote B = %+v, %v", q, err)
@@ -273,6 +277,7 @@ func TestCacheIsolatedPerWorkspace(t *testing.T) {
 	if p.Calls.Load() != calls+1 || res.Cached != 0 || res.Hits != 1 || res.CreditsCommitted != 1 {
 		t.Fatalf("RunResult B = %+v calls %d->%d", res, calls, p.Calls.Load())
 	}
+	assertCharge(t, pool, b, res, 1, 0, res.Companies)
 	// Workspace A's cached row is still free for A.
 	if again := mustRun(t, s, a, "k2", "", cs); again.Cached != 1 || again.ReservationID != "" {
 		t.Fatalf("RunResult A again = %+v", again)
@@ -288,7 +293,8 @@ func TestCacheKeyedByIdentity(t *testing.T) {
 	cs := cands(1)
 	p := hitProvider(cs, nil, nil)
 	s := newService(pool, p)
-	mustRun(t, s, ws, "k1", "", cs)
+	first := mustRun(t, s, ws, "k1", "", cs)
+	assertCharge(t, pool, ws, first, 1, 0, first.Companies)
 	same := []Candidate{{Ref: "c1", LegalName: "  ZEPHYR plumbing, L.L.C. ", State: " tx "}}
 	if q, err := s.Quote(context.Background(), ws, same); err != nil || q.AlreadyEnriched != 1 {
 		t.Fatalf("normalized identity Quote = %+v, %v", q, err)
@@ -301,10 +307,11 @@ func TestCacheKeyedByIdentity(t *testing.T) {
 	p.Results["c1"] = []resolver.SourceRecordInput{record(other[0])}
 	calls := p.Calls.Load()
 	res := mustRun(t, s, ws, "k2", "", other)
-	if p.Calls.Load() != calls+1 || res.Cached != 0 || res.CreditsCommitted != 1 {
+	// The new cache key still returns the same source record and canonical company.
+	if p.Calls.Load() != calls+1 || res.Cached != 0 || !reflect.DeepEqual(res.Companies, first.Companies) {
 		t.Fatalf("RunResult = %+v", res)
 	}
-	assertInvariants(t, pool, ws)
+	assertCharge(t, pool, ws, res, 0, 1, []string{})
 }
 
 func TestRegistryIdentityAndRequestHash(t *testing.T) {
@@ -509,25 +516,27 @@ func TestRunStaleReservationReleasedMidRun(t *testing.T) {
 	pool := testdb.New(t)
 	ws := seedWorkspace(t, pool, ledger.Solo)
 	fund(t, pool, ws, 10)
-	cs := cands(3)
-	p := hitProvider(cs, nil, nil)
+	cs, p := sameCompanySources()
 	p.OnLookup = func(ctx context.Context, c Candidate) {
-		if c.Ref != "c2" {
+		if c.Ref != cs[1].Ref {
 			return
 		}
-		id := scalar[string](t, pool, `SELECT id::text FROM credit_reservations WHERE workspace_id=$1`, ws)
-		if _, err := ledger.Refund(ctx, pool, id, testNow); err != nil {
-			t.Error(err)
+		released, err := ledger.ReleaseStale(ctx, pool, abandonedAfter, testNow.Add(abandonedAfter+time.Second))
+		if err != nil || released != 1 {
+			t.Fatalf("release stale: %d, %v", released, err)
 		}
 	}
-	res := mustRun(t, newService(pool, p), ws, "k", "", cs)
-	if res.Hits != 3 || res.CreditsCommitted != 0 || res.CreditsRefunded != 3 {
+	s := newService(pool, p)
+	res := mustRun(t, s, ws, "k", "", cs[:2])
+	if res.Hits != 2 || len(res.Companies) != 1 {
 		t.Fatalf("RunResult = %+v", res)
 	}
-	if n := scalar[int](t, pool, `SELECT count(*) FROM source_fetch_cache WHERE NOT zero_hit`); n != 3 {
+	assertCharge(t, pool, ws, res, 0, 2, []string{})
+	if n := scalar[int](t, pool, `SELECT count(*) FROM source_fetch_cache WHERE NOT zero_hit`); n != 2 {
 		t.Fatalf("hits not delivered: %d cache rows", n)
 	}
-	assertInvariants(t, pool, ws)
+	next := mustRun(t, s, ws, "next-source", "", cs[2:])
+	assertCharge(t, pool, ws, next, 1, 0, res.Companies)
 }
 
 func TestRunValidation(t *testing.T) {
@@ -632,6 +641,7 @@ func TestRunCommitsHitsRefundsZeroHits(t *testing.T) {
 	if !sort.StringsAreSorted(res.Companies) {
 		t.Fatalf("Companies unsorted: %v", res.Companies)
 	}
+	assertCharge(t, pool, ws, res, 2, 1, res.Companies)
 	if got := scalar[int64](t, pool, `SELECT sum(balance_remaining) FROM credit_buckets WHERE workspace_id=$1`, ws); got != 8 {
 		t.Fatalf("balance = %d, want 8", got)
 	}
@@ -644,7 +654,6 @@ func TestRunCommitsHitsRefundsZeroHits(t *testing.T) {
 	if n := scalar[int](t, pool, `SELECT count(*) FROM source_fetch_cache WHERE NOT zero_hit AND payload IS NOT NULL`); n != 2 {
 		t.Fatalf("hit cache rows = %d", n)
 	}
-	assertInvariants(t, pool, ws)
 }
 
 func TestRunRefundsFailures(t *testing.T) {
@@ -663,7 +672,7 @@ func TestRunRefundsFailures(t *testing.T) {
 	if n := scalar[int](t, pool, `SELECT count(*) FROM source_fetch_cache WHERE cache_key=$1`, cacheKey(ws, cs[1])); n != 0 {
 		t.Fatal("failed lookup wrote cache")
 	}
-	assertInvariants(t, pool, ws)
+	assertCharge(t, pool, ws, res, 2, 1, res.Companies)
 }
 
 func TestRunAllFailedRefundsAll(t *testing.T) {
@@ -682,7 +691,7 @@ func TestRunAllFailedRefundsAll(t *testing.T) {
 	if st := scalar[string](t, pool, `SELECT status FROM credit_reservations WHERE id=$1`, res.ReservationID); st != "refunded" {
 		t.Fatalf("reservation status = %s", st)
 	}
-	assertInvariants(t, pool, ws)
+	assertCharge(t, pool, ws, res, 0, 2, []string{})
 }
 
 // If recovery finalized the row while the run was live, finish returns the stored result.

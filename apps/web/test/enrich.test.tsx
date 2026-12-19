@@ -5,7 +5,7 @@ import {EnrichPage} from '../src/enrich/EnrichPage.tsx';
 import {fakeApi,renderApp,json,apiError,sessionRoutes} from './fakeApi.ts';
 const id='00000000-0000-4000-8000-000000000010';
 const quote={candidate_count:2,already_enriched:0,billable:2,credits_required:2,credits_available:100,shortfall:0,overage_estimate_cents:0};
-const result={run_id:id,reservation_id:id,hits:1,zero_hits:0,failed:0,cached:0,unprocessed:1,status:'partial',credits_committed:1,credits_refunded:1,companies:[id]};
+const result={run_id:id,reservation_id:id,hits:1,zero_hits:0,failed:0,cached:0,unprocessed:1,status:'partial',credits_committed:1,credits_refunded:1,companies:[id],charged_companies:[id]};
 const csv = 'legal_name,state\nAcme,FL\nOther,GA';
 const otherCsv = 'legal_name,state\nNew,FL';
 async function getQuote(value = csv, button = 'Run enrichment'){
@@ -18,7 +18,7 @@ test('quote numbers render and shortfall blocks run',async()=>{
  renderApp('/buy-boxes/'+id+'/enrich');await getQuote();
  expect(screen.getByRole('button',{name:'Run enrichment'})).toBeDisabled();
  expect(screen.getByText('Not enough credits — 2 short')).toBeVisible();
- expect(screen.getByText('Credits required: 2')).toBeVisible();
+ expect(screen.getByText('Up to 2 credits')).toBeVisible();
 });
 test('double click sends one run; partial refund copy and credits refresh',async()=>{
  let finish:((r:Response)=>void)|undefined;
@@ -30,6 +30,9 @@ test('double click sends one run; partial refund copy and credits refresh',async
  await waitFor(()=>expect(calls.filter(c=>c.url.endsWith('/enrichment/run'))).toHaveLength(1));
  finish!(json(result));
  await screen.findByText('Some lookups did not finish; unused credits were refunded.');
+ expect(screen.getByText('Credits charged: 1')).toBeVisible();
+ expect(screen.getByText('Credits returned: 1')).toBeVisible();
+ expect(screen.getByText('A company found in more than one source is charged once.')).toBeVisible();
  await waitFor(()=>expect(calls.filter(c=>c.url.endsWith('/credits'))).toHaveLength(2));
  expect(calls.filter(c=>c.url.endsWith('/review-queue'))).toHaveLength(2);
 });

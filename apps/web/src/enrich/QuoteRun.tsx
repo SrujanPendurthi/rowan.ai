@@ -137,7 +137,7 @@ export function QuoteRun({buyBoxId, getCandidates, quoteDisabled, children}: Pro
       <p>Candidates: {quote.candidate_count}</p>
       <p>Already enriched: {quote.already_enriched}</p>
       <p>Billable: {quote.billable}</p>
-      <p>Credits required: {quote.credits_required}</p>
+      <p>Up to {quote.credits_required} credits</p>
       <p>Available: {quote.credits_available}</p>
       <p>Shortfall: {quote.shortfall}</p>
       {quote.shortfall > 0 && <p>Not enough credits — {quote.shortfall} short</p>}
@@ -147,8 +147,11 @@ export function QuoteRun({buyBoxId, getCandidates, quoteDisabled, children}: Pro
       <h2>Run result</h2>
       <p>Status: {result.status}</p>
       {result.status === 'partial' && <p>Some lookups did not finish; unused credits were refunded.</p>}
-      {(['hits','zero_hits','failed','cached','unprocessed','credits_committed','credits_refunded'] as const)
+      {(['hits','zero_hits','failed','cached','unprocessed'] as const)
         .map(k => <p key={k}>{k.replaceAll('_', ' ')}: {result[k]}</p>)}
+      <p>Credits charged: {result.credits_committed}</p>
+      <p>Credits returned: {result.credits_refunded}</p>
+      <p>A company found in more than one source is charged once.</p>
       {result.companies.length > 0 && <RunCompanyLinks key={result.run_id} ids={result.companies}/>}
     </section>}
   </>;

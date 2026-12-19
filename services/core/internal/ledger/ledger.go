@@ -305,90 +305,108 @@ func Settle(ctx context.Context, pool *pgxpool.Pool, reservationID string, used 
 	return result, err
 }
 
-// settle also reports whether this call changed a reserved reservation.
+// SettleInTx applies the same settlement as Settle in the caller's transaction.
+func SettleInTx(ctx context.Context, tx pgx.Tx, reservationID string, used int64, now time.Time) (Reservation, error) {
+	result, _, err := settleInTx(ctx, tx, reservationID, used, now)
+	if err != nil {
+		return Reservation{}, fmt.Errorf("ledger: settle: %w", invalidRequestError(err))
+	}
+	return result, nil
+}
+
 func settle(ctx context.Context, pool *pgxpool.Pool, reservationID string, used int64, now time.Time) (Reservation, bool, error) {
 	if used < 0 {
 		return Reservation{}, false, fmt.Errorf("ledger: settle: %w", ErrInvalidRequest)
 	}
-	now = now.UTC()
 	var result Reservation
-	changed := false
+	var changed bool
 	err := db.InTx(ctx, pool, func(tx pgx.Tx) error {
-		var workspace string
-		if err := tx.QueryRow(ctx, `SELECT id::text, workspace_id::text, amount, committed_amount, status
-			FROM credit_reservations WHERE id=$1 FOR UPDATE`, reservationID).
-			Scan(&result.ID, &workspace, &result.Amount, &result.CommittedAmount, &result.Status); err != nil {
-			return err
-		}
-		if used > result.Amount {
-			return ErrInvalidRequest
-		}
-		if result.Status != "reserved" {
-			if (result.Status == "committed" && result.CommittedAmount == used) || (result.Status == "refunded" && used == 0) {
-				return nil
-			}
-			return ErrIdempotencyConflict
-		}
-		// Match Reserve and ExpireDue's bucket lock order, independent of FIFO order.
-		rows, err := tx.Query(ctx, `SELECT id FROM credit_buckets WHERE id IN
-			(SELECT bucket_id FROM credit_ledger_entries WHERE reservation_id=$1 AND entry_type='reserve')
-			ORDER BY id FOR UPDATE`, reservationID)
-		if err != nil {
-			return err
-		}
-		if _, err := pgx.CollectRows(rows, pgx.RowTo[int64]); err != nil {
-			return err
-		}
-		rows, err = tx.Query(ctx, `SELECT bucket_id, amount FROM credit_ledger_entries
-			WHERE reservation_id=$1 AND entry_type='reserve' ORDER BY id`, reservationID)
-		if err != nil {
-			return err
-		}
-		type allocation struct{ bucketID, amount int64 }
-		lots, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (allocation, error) {
-			var lot allocation
-			err := row.Scan(&lot.bucketID, &lot.amount)
-			return lot, err
-		})
-		if err != nil {
-			return err
-		}
-		remaining := used
-		for _, lot := range lots {
-			if remaining == 0 {
-				break
-			}
-			amount := min(remaining, lot.amount)
-			if err := settlementEntry(ctx, tx, workspace, reservationID, lot.bucketID, "commit", amount, now); err != nil {
-				return err
-			}
-			remaining -= amount
-		}
-		remaining = result.Amount - used
-		for i := len(lots) - 1; i >= 0 && remaining > 0; i-- {
-			lot := lots[i]
-			amount := min(remaining, lot.amount)
-			// Refunds return to the source lot even when it has expired.
-			if _, err := tx.Exec(ctx, `UPDATE credit_buckets SET balance_remaining=balance_remaining+$2 WHERE id=$1`, lot.bucketID, amount); err != nil {
-				return err
-			}
-			if err := settlementEntry(ctx, tx, workspace, reservationID, lot.bucketID, "refund", amount, now); err != nil {
-				return err
-			}
-			remaining -= amount
-		}
-		result.Status, result.CommittedAmount = "committed", used
-		if used == 0 {
-			result.Status = "refunded"
-		}
-		_, err = tx.Exec(ctx, `UPDATE credit_reservations SET status=$2, committed_amount=$3, settled_at=$4 WHERE id=$1`, reservationID, result.Status, used, now)
-		changed = err == nil
+		var err error
+		result, changed, err = settleInTx(ctx, tx, reservationID, used, now)
 		return err
 	})
 	if err != nil {
 		return Reservation{}, false, fmt.Errorf("ledger: settle: %w", invalidRequestError(err))
 	}
 	return result, changed, nil
+}
+
+// settleInTx also reports whether this call changed a reserved reservation.
+func settleInTx(ctx context.Context, tx pgx.Tx, reservationID string, used int64, now time.Time) (Reservation, bool, error) {
+	if used < 0 {
+		return Reservation{}, false, ErrInvalidRequest
+	}
+	now = now.UTC()
+	var result Reservation
+	var workspace string
+	if err := tx.QueryRow(ctx, `SELECT id::text, workspace_id::text, amount, committed_amount, status
+		FROM credit_reservations WHERE id=$1 FOR UPDATE`, reservationID).
+		Scan(&result.ID, &workspace, &result.Amount, &result.CommittedAmount, &result.Status); err != nil {
+		return Reservation{}, false, err
+	}
+	if used > result.Amount {
+		return Reservation{}, false, ErrInvalidRequest
+	}
+	if result.Status != "reserved" {
+		if (result.Status == "committed" && result.CommittedAmount == used) || (result.Status == "refunded" && used == 0) {
+			return result, false, nil
+		}
+		return Reservation{}, false, ErrIdempotencyConflict
+	}
+	// Match Reserve and ExpireDue's bucket lock order, independent of FIFO order.
+	rows, err := tx.Query(ctx, `SELECT id FROM credit_buckets WHERE id IN
+		(SELECT bucket_id FROM credit_ledger_entries WHERE reservation_id=$1 AND entry_type='reserve')
+		ORDER BY id FOR UPDATE`, reservationID)
+	if err != nil {
+		return Reservation{}, false, err
+	}
+	if _, err := pgx.CollectRows(rows, pgx.RowTo[int64]); err != nil {
+		return Reservation{}, false, err
+	}
+	rows, err = tx.Query(ctx, `SELECT bucket_id, amount FROM credit_ledger_entries
+		WHERE reservation_id=$1 AND entry_type='reserve' ORDER BY id`, reservationID)
+	if err != nil {
+		return Reservation{}, false, err
+	}
+	type allocation struct{ bucketID, amount int64 }
+	lots, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (allocation, error) {
+		var lot allocation
+		err := row.Scan(&lot.bucketID, &lot.amount)
+		return lot, err
+	})
+	if err != nil {
+		return Reservation{}, false, err
+	}
+	remaining := used
+	for _, lot := range lots {
+		if remaining == 0 {
+			break
+		}
+		amount := min(remaining, lot.amount)
+		if err := settlementEntry(ctx, tx, workspace, reservationID, lot.bucketID, "commit", amount, now); err != nil {
+			return Reservation{}, false, err
+		}
+		remaining -= amount
+	}
+	remaining = result.Amount - used
+	for i := len(lots) - 1; i >= 0 && remaining > 0; i-- {
+		lot := lots[i]
+		amount := min(remaining, lot.amount)
+		// Refunds return to the source lot even when it has expired.
+		if _, err := tx.Exec(ctx, `UPDATE credit_buckets SET balance_remaining=balance_remaining+$2 WHERE id=$1`, lot.bucketID, amount); err != nil {
+			return Reservation{}, false, err
+		}
+		if err := settlementEntry(ctx, tx, workspace, reservationID, lot.bucketID, "refund", amount, now); err != nil {
+			return Reservation{}, false, err
+		}
+		remaining -= amount
+	}
+	result.Status, result.CommittedAmount = "committed", used
+	if used == 0 {
+		result.Status = "refunded"
+	}
+	_, err = tx.Exec(ctx, `UPDATE credit_reservations SET status=$2, committed_amount=$3, settled_at=$4 WHERE id=$1`, reservationID, result.Status, used, now)
+	return result, err == nil, err
 }
 
 func settlementEntry(ctx context.Context, tx pgx.Tx, workspace, reservation string, bucketID int64, kind string, amount int64, now time.Time) error {
