@@ -188,14 +188,7 @@ func Search(ctx context.Context, pool *pgxpool.Pool, p SearchParams) (SearchPage
 
 	page := SearchPage{BuyBoxID: p.BuyBoxID, Candidates: []SearchCandidate{}, FilteredBy: []string{}, Unverified: []string{}}
 	err := db.InTx(ctx, pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"); err != nil {
-			return err
-		}
-		// Keep a tighter connection-level timeout if one is configured. The
-		// pg_settings value for statement_timeout is in milliseconds.
-		if _, err := tx.Exec(ctx, `SELECT set_config('statement_timeout',
-			LEAST(COALESCE(NULLIF(setting::int, 0), $1::int), $1)::text, true)
-			FROM pg_settings WHERE name = 'statement_timeout'`, int32(searchTimeout.Milliseconds())); err != nil {
+		if err := configureSearchTx(ctx, tx); err != nil {
 			return err
 		}
 		var raw json.RawMessage
@@ -229,6 +222,20 @@ func Search(ctx context.Context, pool *pgxpool.Pool, p SearchParams) (SearchPage
 		return SearchPage{}, fmt.Errorf("%w: %w", ErrSearchTimeout, err)
 	}
 	return SearchPage{}, fmt.Errorf("registry search: %w", err)
+}
+
+func configureSearchTx(ctx context.Context, tx pgx.Tx) error {
+	if _, err := tx.Exec(ctx, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"); err != nil {
+		return err
+	}
+	// Keep a tighter connection-level timeout if one is configured. The
+	// pg_settings value for statement_timeout is in milliseconds.
+	// Custom plans let PostgreSQL use the city index for a bound city filter.
+	_, err := tx.Exec(ctx, `SELECT set_config('statement_timeout',
+		LEAST(COALESCE(NULLIF(setting::int, 0), $1::int), $1)::text, true),
+		set_config('plan_cache_mode', 'force_custom_plan', true)
+		FROM pg_settings WHERE name = 'statement_timeout'`, int32(searchTimeout.Milliseconds()))
+	return err
 }
 
 type searchRow struct {
