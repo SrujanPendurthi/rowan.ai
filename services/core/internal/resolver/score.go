@@ -46,13 +46,26 @@ func normalizeText(s string) string {
 
 // NormalizeName removes punctuation and repeated trailing legal suffixes.
 func NormalizeName(s string) string {
+	return strings.Join(trimLegalSuffixes(nameTokens(s)), " ")
+}
+
+// HasLegalSuffix reports whether the name ends with a recognized legal suffix.
+func HasLegalSuffix(s string) bool {
+	tokens := nameTokens(s)
+	return len(trimLegalSuffixes(tokens)) < len(tokens)
+}
+
+func nameTokens(s string) []string {
 	s = strings.Map(func(r rune) rune {
 		if unicode.IsPunct(r) {
 			return -1
 		}
 		return r
 	}, strings.ToLower(s))
-	tokens := strings.Fields(s)
+	return strings.Fields(s)
+}
+
+func trimLegalSuffixes(tokens []string) []string {
 	for len(tokens) > 0 {
 		n := len(tokens)
 		if n >= 3 && tokens[n-3] == "l" && tokens[n-2] == "l" && tokens[n-1] == "c" {
@@ -63,10 +76,10 @@ func NormalizeName(s string) string {
 		case "inc", "incorporated", "llc", "corp", "corporation", "co", "company", "ltd", "limited", "lp", "llp", "pllc":
 			tokens = tokens[:n-1]
 		default:
-			return strings.Join(tokens, " ")
+			return tokens
 		}
 	}
-	return ""
+	return tokens
 }
 
 func normalizeDomain(s string) string {

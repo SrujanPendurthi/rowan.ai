@@ -416,3 +416,20 @@ func TestDiscoveryCandidatesMapsStatementTimeoutTo503(t *testing.T) {
 		t.Fatalf("statement timeout observed=%v, response=%+v, err=%v", canceledByStatementTimeout, result, err)
 	}
 }
+
+func TestDiscoveryCandidatesIndividualLicensee(t *testing.T) {
+	e := newEnv(t)
+	_, _, token := e.tenant(ledger.Solo)
+	box := discoveryBuyBox(t, e, token, "kb", cand{"states_in": []string{"FL"}})
+	person := discoveryEntity("fl_dbpr", "SMITH JANE M", "FL", "TAMPA", "", "0601")
+	person.Facts.Principal = person.Facts.LegalName
+	business := discoveryEntity("fl_dbpr", "ACME LLC", "FL", "TAMPA", "", "0601")
+	business.Facts.Principal = business.Facts.LegalName
+	loadDiscoveryEntities(t, e, person, business)
+
+	page := discoveryPage(t, e, token, cand{"buy_box_id": box})
+	if len(page.Candidates) != 2 || page.Candidates[0].Name != "ACME LLC" || page.Candidates[0].IndividualLicensee ||
+		page.Candidates[1].Name != "SMITH JANE M" || !page.Candidates[1].IndividualLicensee {
+		t.Fatalf("candidates = %+v", page.Candidates)
+	}
+}

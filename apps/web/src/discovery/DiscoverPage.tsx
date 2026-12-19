@@ -6,7 +6,7 @@ import {
 import { api } from '../api/client.ts';
 import { criterionLabel } from '../buybox/criteria.ts';
 import { QuoteRun } from '../enrich/QuoteRun.tsx';
-import { QualityBadge } from '../ui/Badges.tsx';
+import { IndividualLicenseeBadge, QualityBadge } from '../ui/Badges.tsx';
 import { ErrorPanel } from '../ui/ErrorPanel.tsx';
 
 const sources = [
@@ -187,7 +187,7 @@ function RegistryDiscovery({id}: {id: string}) {
                   <td><input type="checkbox" aria-label={`Select ${row.name} from ${source}${details ? ` (${details})` : ''}`} checked={checked}
                     disabled={busy || (atLimit && !checked)}
                     onChange={event => changeSelection([row.registry_id], event.target.checked, resetQuote)}/></td>
-                  <th scope="row">{row.name}{row.already_enriched && <p>Already enriched</p>}</th>
+                  <th scope="row">{row.name}{row.individual_licensee && <> <IndividualLicenseeBadge/></>}{row.already_enriched && <p>Already enriched</p>}</th>
                   <td>{row.city || '—'}</td>
                   <td>{row.state || 'Unknown'}</td>
                   <td>{source}</td>

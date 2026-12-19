@@ -652,3 +652,69 @@ func TestEnrichRunForeignBuyBoxIsNotFound(t *testing.T) {
 		t.Fatal("provider called for a foreign buy box")
 	}
 }
+
+func TestDiscoveryLeadIndividualLicenseeRequiresAllActiveRecords(t *testing.T) {
+	e := newEnv(t)
+	ws, _, token := e.tenant(ledger.Solo)
+	person := e.ingest(ws, resolver.SourceRecordInput{
+		SourceSystem: "fl_dbpr", ExternalRef: "individual",
+		Facts: resolver.RecordFacts{LegalName: "SMITH JANE M", Principal: "SMITH JANE M"},
+		Citations: []quality.Citation{
+			citation("legal_name", `"SMITH JANE M"`, quality.VerifiedFiling, quality.FundOnly),
+			citation("principal", `"SMITH JANE M"`, quality.VerifiedFiling, quality.FundOnly),
+		},
+	})
+	box := e.buyBox(token, "kb")
+
+	check := func(t *testing.T, want bool) {
+		t.Helper()
+		rec := e.do("POST", "/v1/discovery/search", token, "", cand{"buy_box_id": box})
+		wantStatus(t, rec, 200)
+		results, _ := decode(t, rec)["results"].([]any)
+		if len(results) != 1 {
+			t.Fatalf("results = %v", results)
+		}
+		row := results[0].(map[string]any)
+		if row["display_name"] != "[REDACTED]" || strings.Contains(rec.Body.String(), "SMITH JANE M") {
+			t.Fatalf("redacted name leaked: %s", rec.Body.String())
+		}
+		if row["individual_licensee"] != want {
+			t.Fatalf("individual_licensee = %v, want %v", row["individual_licensee"], want)
+		}
+	}
+	exec := func(t *testing.T, query string, args ...any) {
+		t.Helper()
+		if _, err := e.pool.Exec(t.Context(), query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	check(t, true)
+	for _, tc := range []struct {
+		source, name string
+		want         bool
+	}{
+		{"fl_dbpr", "DOE JOHN", true},
+		{"sam", "SMITH JANE M", false},
+		{"fl_sunbiz", "SMITH JANE M", false},
+		{"fl_dbpr", "ACME INC", false},
+	} {
+		t.Run(tc.source+"/"+tc.name, func(t *testing.T) {
+			ref := tc.source + "/" + tc.name
+			exec(t, `WITH record AS (
+				INSERT INTO source_records(workspace_id,source_system,external_ref,payload,content_hash,fetched_at)
+				VALUES ($1,$2,$3,jsonb_build_object('facts',jsonb_build_object('LegalName',$4::text,'Principal',$4::text)),'',$5)
+				RETURNING id
+			)
+			INSERT INTO entity_merge_links(canonical_company_id,source_record_id,merge_confidence_score,match_reasons,merge_mode,status)
+			SELECT $6,id,1,'{}','manual','active' FROM record`, ws, tc.source, ref, tc.name, testNow, person.CanonicalID)
+			check(t, tc.want)
+			exec(t, `UPDATE entity_merge_links SET status='split'
+				WHERE source_record_id=(SELECT id FROM source_records WHERE workspace_id=$1 AND source_system=$2 AND external_ref=$3)`,
+				ws, tc.source, ref)
+			check(t, true)
+		})
+	}
+	exec(t, `UPDATE entity_merge_links SET status='split' WHERE source_record_id=$1`, person.SourceRecordID)
+	check(t, false)
+}

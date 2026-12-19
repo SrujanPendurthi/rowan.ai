@@ -117,3 +117,11 @@ func dbprEntity(fields []string, line int) Entity {
 		Raw: raw, SourceUpdatedAt: parseDBPRDate(raw["effective_date"]),
 	}
 }
+
+// IsIndividualLicensee identifies when the DBPR parser used the licensee
+// name as the legal name and the name has no recognized business suffix.
+func IsIndividualLicensee(source string, facts resolver.RecordFacts) bool {
+	name := strings.TrimSpace(facts.LegalName)
+	return source == "fl_dbpr" && name != "" && strings.TrimSpace(facts.DBA) == "" &&
+		name == strings.TrimSpace(facts.Principal) && !resolver.HasLegalSuffix(name)
+}

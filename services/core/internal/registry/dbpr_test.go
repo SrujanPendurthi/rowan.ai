@@ -229,3 +229,29 @@ func TestLoadDBPRCanceled(t *testing.T) {
 		t.Fatalf("canceled load = %+v, %v", stats, err)
 	}
 }
+
+func TestIndividualLicensee(t *testing.T) {
+	for _, tc := range []struct {
+		name, source, licensee, dba string
+		want                        bool
+	}{
+		{"individual", "fl_dbpr", "SMITH JANE M", "", true},
+		{"DBA", "fl_dbpr", "SMITH JANE M", "JANE'S ELECTRIC", false},
+		{"DBA equal to licensee", "fl_dbpr", "SMITH JANE M", "SMITH JANE M", false},
+		{"LLC", "fl_dbpr", "ACME L. L. C.", "", false},
+		{"corporation", "fl_dbpr", "ACME CORP.", "", false},
+		{"incorporated", "fl_dbpr", "ACME INC", "", false},
+		{"empty", "fl_dbpr", "", "", false},
+		{"SAM", "sam", "SMITH JANE M", "", false},
+		{"Sunbiz", "fl_sunbiz", "SMITH JANE M", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fields := make([]string, dbprMinFields)
+			fields[2], fields[3] = tc.licensee, tc.dba
+			entity := dbprEntity(fields, 1)
+			if got := IsIndividualLicensee(tc.source, entity.Facts); got != tc.want {
+				t.Fatalf("individual licensee = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

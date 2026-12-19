@@ -77,18 +77,19 @@ func ListLicenseTypes(ctx context.Context, pool *pgxpool.Pool) ([]LicenseTypeCou
 
 // SearchCandidate and SearchCriterion allowlist the public response fields.
 type SearchCandidate struct {
-	RegistryID        string            `json:"registry_id"`
-	Name              string            `json:"name"`
-	City              string            `json:"city"`
-	State             string            `json:"state"`
-	SourceSystem      string            `json:"source_system"`
-	LicenseType       string            `json:"license_type"`
-	DataQualityStatus quality.Status    `json:"data_quality_status"`
-	ProxyFlag         string            `json:"proxy_flag"`
-	ProxyLabel        string            `json:"proxy_label"`
-	AlreadyEnriched   bool              `json:"already_enriched"`
-	Fit               string            `json:"fit"`
-	Criteria          []SearchCriterion `json:"criteria"`
+	RegistryID         string            `json:"registry_id"`
+	Name               string            `json:"name"`
+	City               string            `json:"city"`
+	State              string            `json:"state"`
+	SourceSystem       string            `json:"source_system"`
+	LicenseType        string            `json:"license_type"`
+	IndividualLicensee bool              `json:"individual_licensee"`
+	DataQualityStatus  quality.Status    `json:"data_quality_status"`
+	ProxyFlag          string            `json:"proxy_flag"`
+	ProxyLabel         string            `json:"proxy_label"`
+	AlreadyEnriched    bool              `json:"already_enriched"`
+	Fit                string            `json:"fit"`
+	Criteria           []SearchCriterion `json:"criteria"`
 }
 
 type SearchCriterion struct {
@@ -288,6 +289,7 @@ func searchPage(ctx context.Context, tx pgx.Tx, p SearchParams, criteria evaluat
 				break
 			}
 			candidate := row.SearchCandidate
+			candidate.IndividualLicensee = IsIndividualLicensee(row.SourceSystem, e.Facts)
 			candidate.DataQualityStatus = quality.VerifiedFiling
 			candidate.Fit = result.Fit
 			candidate.Criteria = make([]SearchCriterion, 0, len(result.Criteria))

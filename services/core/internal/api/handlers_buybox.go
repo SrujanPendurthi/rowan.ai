@@ -13,6 +13,7 @@ import (
 	"rowan.ai/rowan/services/core/internal/db"
 	"rowan.ai/rowan/services/core/internal/evaluate"
 	"rowan.ai/rowan/services/core/internal/export"
+	"rowan.ai/rowan/services/core/internal/registry"
 	"rowan.ai/rowan/services/core/internal/resolver"
 )
 
@@ -94,13 +95,14 @@ func (s *server) getBuyBox(c *call) (response, error) {
 }
 
 type evaluationJSON struct {
-	ID                string          `json:"id"`
-	DisplayName       string          `json:"display_name"`
-	PendingReview     bool            `json:"pending_review"`
-	Fit               string          `json:"fit"`
-	OverallScore      float64         `json:"overall_score"`
-	CriteriaBreakdown json.RawMessage `json:"criteria_breakdown"`
-	EvaluatedAt       time.Time       `json:"evaluated_at"`
+	ID                 string          `json:"id"`
+	DisplayName        string          `json:"display_name"`
+	PendingReview      bool            `json:"pending_review"`
+	IndividualLicensee bool            `json:"individual_licensee"`
+	Fit                string          `json:"fit"`
+	OverallScore       float64         `json:"overall_score"`
+	CriteriaBreakdown  json.RawMessage `json:"criteria_breakdown"`
+	EvaluatedAt        time.Time       `json:"evaluated_at"`
 }
 
 // requireBuyBox returns errNotFound unless the buy box belongs to the workspace.
@@ -150,7 +152,12 @@ func (s *server) evaluations(ctx context.Context, workspaceID, buyBoxID string, 
 	if err != nil {
 		return nil, err
 	}
+	individuals, err := s.individualLicenseeCompanies(ctx, workspaceID, ids)
+	if err != nil {
+		return nil, err
+	}
 	for i := range out {
+		out[i].IndividualLicensee = individuals[out[i].ID]
 		if names[out[i].ID] {
 			out[i].DisplayName = export.Redacted
 		}
@@ -159,6 +166,34 @@ func (s *server) evaluations(ctx context.Context, workspaceID, buyBoxID string, 
 		}
 	}
 	return out, nil
+}
+
+// individualLicenseeCompanies evaluates current active links in one batch.
+func (s *server) individualLicenseeCompanies(ctx context.Context, workspaceID string, ids []string) (map[string]bool, error) {
+	individuals := make(map[string]bool)
+	if len(ids) == 0 {
+		return individuals, nil
+	}
+	rows, err := s.Pool.Query(ctx, `SELECT l.canonical_company_id::text, r.source_system,
+		COALESCE(r.payload #>> '{facts,LegalName}', ''),
+		COALESCE(r.payload #>> '{facts,DBA}', ''),
+		COALESCE(r.payload #>> '{facts,Principal}', '')
+		FROM entity_merge_links l JOIN source_records r ON r.id=l.source_record_id
+		WHERE l.canonical_company_id=ANY($1::uuid[]) AND l.status='active' AND r.workspace_id=$2`, ids, workspaceID)
+	if err != nil {
+		return nil, fmt.Errorf("query active licensee records: %w", err)
+	}
+	var id, source string
+	var facts resolver.RecordFacts
+	_, err = pgx.ForEachRow(rows, []any{&id, &source, &facts.LegalName, &facts.DBA, &facts.Principal}, func() error {
+		prior, seen := individuals[id]
+		individuals[id] = (!seen || prior) && registry.IsIndividualLicensee(source, facts)
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("read active licensee records: %w", err)
+	}
+	return individuals, nil
 }
 
 func (s *server) listEvaluations(c *call) (response, error) {

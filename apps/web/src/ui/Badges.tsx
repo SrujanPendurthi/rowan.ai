@@ -16,3 +16,6 @@ export function CriterionBadge({status}:{status:CriterionStatus}) {
 export function FitBadge({fit}:{fit:Fit}) {
   return <span className="badge">{fitLabels[fit]}</span>;
 }
+export function IndividualLicenseeBadge() {
+  return <span className="badge">Individual licensee</span>;
+}

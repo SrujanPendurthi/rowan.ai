@@ -33,7 +33,7 @@ const result = {
 function company(n: number, overrides: Partial<RegistryCandidate> = {}): RegistryCandidate {
   return {
     registry_id: uuid(n), name: 'Company ' + n, city: 'TAMPA', state: 'FL',
-    source_system: 'fl_dbpr', license_type: '0601', data_quality_status: 'verified_filing',
+    source_system: 'fl_dbpr', individual_licensee: false, license_type: '0601', data_quality_status: 'verified_filing',
     proxy_flag: 'none', proxy_label: 'none', already_enriched: false,
     fit: 'partial_unverified', criteria: [{
       criterion: 'revenue_min_cents', status: 'UNVERIFIED_LOW_CONFIDENCE', data_quality_status: 'missing',
@@ -82,6 +82,17 @@ test('Buy-Box links to registry discovery before CSV and renders the registry ev
   expect(screen.getByText('Post-sale proxy (registry record)')).toBeVisible();
   expect(screen.getByText('Unverified criteria: Minimum revenue ($).')).toBeVisible();
   expect(screen.queryByRole('button', {name: 'Load more'})).not.toBeInTheDocument();
+});
+
+test('Discover tags only individual licensees next to their names', async () => {
+  fakeApi({
+    ...discoverySessionRoutes,
+    [discovery]: () => page([company(1, {name: 'SMITH JANE M', individual_licensee: true}), company(2)]),
+  });
+  renderApp(detailPath + '/discover');
+  const individual = await screen.findByRole('rowheader', {name: /SMITH JANE M/});
+  expect(within(individual).getByText('Individual licensee')).toBeVisible();
+  expect(within(screen.getByRole('rowheader', {name: 'Company 2'})).queryByText('Individual licensee')).not.toBeInTheDocument();
 });
 
 test('load more preserves selection and sends registry identities and verbatim fields to quote and run', async () => {

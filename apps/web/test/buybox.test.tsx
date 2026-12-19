@@ -79,7 +79,7 @@ test('detail groups unverified criteria by quality and keeps verified decisions 
 test('detail fit filters send enum values and re-query discovery',async()=>{
  const calls=fakeApi({...sessionRoutes,['GET /api/v1/buy-boxes/'+id]:()=>json(box),
  'POST /api/v1/discovery/search':()=>json({buy_box_id:id,results:[{id,display_name:'Acme',pending_review:true,fit:'partial_unverified',
- overall_score:.5,evaluated_at:box.created_at,criteria_breakdown:[{criterion:'revenue_min_cents',status:'UNVERIFIED_LOW_CONFIDENCE',data_quality_status:'commercial_estimate'}]}]})});
+ individual_licensee:false,overall_score:.5,evaluated_at:box.created_at,criteria_breakdown:[{criterion:'revenue_min_cents',status:'UNVERIFIED_LOW_CONFIDENCE',data_quality_status:'commercial_estimate'}]}]})});
  renderApp('/buy-boxes/'+id);await screen.findByText('Unverified');
  fireEvent.click(screen.getByLabelText('Fail'));
  await waitFor(()=>expect(calls.filter(c=>c.method==='POST')).toHaveLength(2));
@@ -88,7 +88,20 @@ test('detail fit filters send enum values and re-query discovery',async()=>{
  await waitFor(()=>expect(calls.filter(c=>c.method==='POST')).toHaveLength(3));
 });
 
-const result=(name:string)=>({buy_box_id:id,results:[{id,display_name:name,pending_review:false,fit:'match',overall_score:1,evaluated_at:box.created_at,criteria_breakdown:[]}]});
+const result=(name:string)=>({buy_box_id:id,results:[{id,display_name:name,pending_review:false,fit:'match',individual_licensee:false,overall_score:1,evaluated_at:box.created_at,criteria_breakdown:[]}]});
+test('lead list tags individual licensees and hides scores', async () => {
+ const person = {...result('SMITH JANE M').results[0], individual_licensee: true, overall_score: .83};
+ const business = {...result('Acme').results[0], id: '00000000-0000-4000-8000-000000000002'};
+ fakeApi({...sessionRoutes, ['GET /api/v1/buy-boxes/' + id]: () => json(box),
+  'POST /api/v1/discovery/search': () => json({buy_box_id: id, results: [person, business]})});
+ renderApp('/buy-boxes/' + id);
+ const personCell = (await screen.findByRole('link', {name: 'SMITH JANE M'})).closest('td')!;
+ expect(within(personCell).getByText('Individual licensee')).toBeVisible();
+ const businessCell = screen.getByRole('link', {name: 'Acme'}).closest('td')!;
+ expect(within(businessCell).queryByText('Individual licensee')).not.toBeInTheDocument();
+ expect(screen.queryByRole('columnheader', {name: 'Score'})).not.toBeInTheDocument();
+ expect(screen.queryByText('0.83')).not.toBeInTheDocument();
+});
 test('zero fits clears leads and skips discovery',async()=>{
  const calls=fakeApi({...sessionRoutes,['GET /api/v1/buy-boxes/'+id]:()=>json(box),
  'POST /api/v1/discovery/search':()=>json(result('Acme'))});
