@@ -39,8 +39,8 @@ Sunbiz event loads report Unmapped and TopUnmapped in JSON, with up to 20
 descriptions sorted by count. Unmapped includes unusable event dates and IDs.
 Pilot output files must be new. Pilot summaries go to stderr. Name recall
 checks indexed registry names and writes misses as CSV to stdout by default.
-Merge sampling infers pairs from saved scores and rules. The summary counts
-links without a unique match.`
+Merge sampling uses the matched record stored on each auto-merge. The summary
+counts missing or stale links as unresolved.`
 
 func main() {
 	if len(os.Args) == 2 && (os.Args[1] == "--help" || os.Args[1] == "-h") ||
