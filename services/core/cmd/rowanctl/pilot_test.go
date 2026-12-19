@@ -137,7 +137,7 @@ func makePilotLinks(t *testing.T, pool *pgxpool.Pool) {
 	ctx := t.Context()
 	err := db.InTx(ctx, pool, func(tx pgx.Tx) error {
 		var ws string
-		if err := tx.QueryRow(ctx, "INSERT INTO workspaces(name,tier,base_tier) VALUES ('pilot','solo','solo') RETURNING id::text").Scan(&ws); err != nil {
+		if err := tx.QueryRow(ctx, "INSERT INTO workspaces(name,tier) VALUES ('pilot','solo') RETURNING id::text").Scan(&ws); err != nil {
 			return err
 		}
 		now := time.Now()
